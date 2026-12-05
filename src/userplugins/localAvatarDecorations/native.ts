@@ -62,8 +62,8 @@ export async function requestHttpRelay(event: IpcMainInvokeEvent, input: RelayRe
 
     const { method, path, key, proof, type, body } = input;
     if (typeof path !== "string") throw new Error("Invalid relay route.");
-    const fullUpload = path === "/v2/me" || path === "/v3/me";
-    const fullSnapshot = path === "/v2/looks" || path === "/v3/looks";
+    const fullUpload = path === "/v2/me" || path === "/v3/me" || path === "/v4/me";
+    const fullSnapshot = path === "/v2/looks" || path === "/v3/looks" || path === "/v4/looks";
     const art = /^\/v1\/art\/[0-9]{16,22}\/[a-f0-9]{32}$/.test(path) ||
         /^\/v[23]\/art\/[0-9]{16,22}\/[a-f0-9]{32}\/(?:decoration|avatar|banner)$/.test(path) ||
         /^\/v3\/art\/[0-9]{16,22}\/[a-f0-9]{32}\/background$/.test(path);
@@ -73,7 +73,7 @@ export async function requestHttpRelay(event: IpcMainInvokeEvent, input: RelayRe
         path === "/v1/auth/claim" || path === "/v1/auth/logout");
     if (!get && !postBody && !postEmpty) throw new Error("Invalid relay route.");
     if (postBody) {
-        const max = path === "/v1/auth/start" ? 512 : fullUpload ? 4 + FULL_LOOK_JSON_BYTES + (FULL_LOOK_SLOTS.length - (path === "/v3/me" ? 0 : 1)) * MAX_IMAGE_BYTES
+        const max = path === "/v1/auth/start" ? 512 : fullUpload ? 4 + FULL_LOOK_JSON_BYTES + (FULL_LOOK_SLOTS.length - (path === "/v2/me" ? 1 : 0)) * MAX_IMAGE_BYTES
             : type === "application/json" ? 2048 : MAX_IMAGE_BYTES;
         if (!(body instanceof ArrayBuffer) || !body.byteLength || body.byteLength > max ||
             !(!fullUpload && type === "application/json" || (path === "/v1/me" || fullUpload) && type === "application/octet-stream")) {

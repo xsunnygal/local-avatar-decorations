@@ -72,13 +72,19 @@ export function isLoopbackRelay(origin: string) {
 export const FULL_LOOK_JSON_BYTES = 16 * 1024;
 export const FULL_SNAPSHOT_BYTES = RELAY_MEMBER_LIMIT * (FULL_LOOK_JSON_BYTES + 128) + 128;
 export const FULL_LOOK_SLOTS = ["decoration", "avatar", "banner", "background"] as const;
+export const RELAY_LOOK_VERSION = 4;
 export type LookSlot = typeof FULL_LOOK_SLOTS[number];
 export type ProfileColors = [number, number];
 export interface GradientStop { at: number; color: number; }
 export interface ProfileGradient { angle: number; stops: GradientStop[]; }
+export interface ProfileVariants {
+    bannerHidden?: true;
+    splitProfileGradients?: true;
+    fullProfileGradient?: ProfileGradient;
+}
 export const MAX_GRADIENT_STOPS = 8;
 export const DEFAULT_BACKGROUND_SHADE = 50;
-export type FullLook = {
+export type FullLook = ProfileVariants & {
     decoration?: PublishedLook["look"];
     avatar?: true;
     banner?: true;
@@ -191,7 +197,7 @@ function wearable(value: unknown, type: 1 | 2 | 3) {
 }
 
 export function parseFullLook(value: unknown): FullLook | undefined {
-    if (!record(value) || !hasOnly(value, ["decoration", "avatar", "banner", "background", "backgroundShade", "gradient", "colors", "nameStyle", "equipped"])) return;
+    if (!record(value) || !hasOnly(value, ["decoration", "avatar", "banner", "background", "backgroundShade", "gradient", "colors", "nameStyle", "equipped", "bannerHidden", "splitProfileGradients", "fullProfileGradient"])) return;
     const out: FullLook = {};
     if (value.decoration !== undefined) {
         const decoration = value.decoration;
@@ -213,6 +219,20 @@ export function parseFullLook(value: unknown): FullLook | undefined {
         if (!gradient) return;
         out.gradient = gradient;
         out.colors = gradientColors(gradient);
+    }
+    if (value.bannerHidden !== undefined) {
+        if (value.bannerHidden !== true) return;
+        out.bannerHidden = true;
+    }
+    if (value.splitProfileGradients !== undefined) {
+        if (value.splitProfileGradients !== true) return;
+        out.splitProfileGradients = true;
+    }
+    if (value.fullProfileGradient !== undefined) {
+        if (!out.splitProfileGradients) return;
+        const gradient = parseProfileGradient(value.fullProfileGradient);
+        if (!gradient) return;
+        out.fullProfileGradient = gradient;
     }
     if (value.backgroundShade !== undefined) {
         if (!out.background || !isBackgroundShade(value.backgroundShade)) return;

@@ -5,7 +5,11 @@
 import type { CSSProperties } from "react";
 
 import { DEFAULT_BACKGROUND_SHADE } from "./relayProtocol";
-import type { GradientStop, ProfileColors, ProfileGradient } from "./relayProtocol";
+import type { GradientStop, ProfileColors, ProfileGradient, ProfileVariants } from "./relayProtocol";
+
+export function gradientForSurface(appearance: (ProfileVariants & { gradient?: ProfileGradient; }) | undefined, full: boolean) {
+    return full && appearance?.splitProfileGradients ? appearance.fullProfileGradient : appearance?.gradient;
+}
 
 export function gradientFromColors(colors: ProfileColors): ProfileGradient {
     return { angle: 180, stops: [{ at: 0, color: colors[0] }, { at: 100, color: colors[1] }] };

@@ -14,7 +14,7 @@ registerHooks({
         }
         const replacements = {
             "@main/settings": "data:text/javascript,export const NativeSettings = { get store() { return globalThis.testNativeSettings.store; } }",
-            "@api/DataStore": "data:text/javascript,export const { get, set, del, update } = globalThis.testDataStore",
+            "@api/DataStore": "data:text/javascript,export const { get, set, setMany, del, update } = globalThis.testDataStore",
             "@webpack/common": "data:text/javascript,export const { AccessibilityStore, React, UserStore } = globalThis.testWebpack",
             "./assets": new URL("../src/userplugins/localAvatarDecorations/assets.ts", import.meta.url).href,
             "./decor": new URL("../src/userplugins/localAvatarDecorations/decor.ts", import.meta.url).href,
@@ -25,6 +25,7 @@ registerHooks({
             "./relayImages": new URL("../src/userplugins/localAvatarDecorations/relayImages.ts", import.meta.url).href,
             "./history": new URL("../src/userplugins/localAvatarDecorations/history.ts", import.meta.url).href,
             "./profileSurface": new URL("../src/userplugins/localAvatarDecorations/profileSurface.ts", import.meta.url).href,
+            "./lookWrites": new URL("../src/userplugins/localAvatarDecorations/lookWrites.ts", import.meta.url).href,
             "./appearance": new URL("../src/userplugins/localAvatarDecorations/appearance.ts", import.meta.url).href,
             "./wearables": new URL("../src/userplugins/localAvatarDecorations/wearables.ts", import.meta.url).href,
             "./nameStyles": new URL("../src/userplugins/localAvatarDecorations/nameStyles.ts", import.meta.url).href
@@ -34,12 +35,18 @@ registerHooks({
 });
 
 const db = new Map();
+let batchWriteError;
 let userId;
 let blocked = false;
 let heldImage;
 globalThis.testDataStore = {
     get: async key => db.get(key),
     set: async (key, value) => { db.set(key, structuredClone(value)); },
+    setMany: async entries => {
+        if (batchWriteError) throw batchWriteError;
+        const prepared = structuredClone(entries);
+        for (const [key, value] of prepared) db.set(key, value);
+    },
     del: async key => { db.delete(key); },
     update: async (key, fn) => { db.set(key, structuredClone(fn(db.get(key)))); }
 };
@@ -435,12 +442,14 @@ test("full looks publish and render all cosmetics, then clear without touching D
     const gradient = { angle: 132, stops: [{ at: 0, color: 0x5865f2 }, { at: 40, color: 0x33ff99 }, { at: 100, color: 0xeb459e }] };
     const colors = gradientColors(gradient);
     const backgroundShade = 35;
+    const fullProfileGradient = { angle: 61, stops: [{ at: 0, color: 0x141414 }, { at: 100, color: 0xeeeeee }] };
+    const variants = { bannerHidden: true, splitProfileGradients: true, fullProfileGradient };
     const gif = new Blob([Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64")]);
     const files = { avatar: gif, banner: gif, background: gif, decoration: new Blob([png]) };
-    const look = parseFullLook({ avatar: true, banner: true, decoration: { kind: "file" }, background: true, gradient, backgroundShade, nameStyle: style,
+    const look = parseFullLook({ avatar: true, banner: true, decoration: { kind: "file" }, background: true, gradient, backgroundShade, ...variants, nameStyle: style,
         equipped: { 1: effect, 2: nameplate, 3: frame } });
     const peerHeaders = { Authorization: "Bearer " + peerKey };
-    assert.equal((await send(origin + "/v3/me", {
+    assert.equal((await send(origin + "/v4/me", {
         method: "POST", headers: { ...peerHeaders, "Content-Type": "application/octet-stream" }, body: packLook(look, files)
     })).status, 200);
 
@@ -453,13 +462,23 @@ test("full looks publish and render all cosmetics, then clear without touching D
     assert.match(media.useProfileImage(peerId, "avatar", false), /^data:image\/png/);
     assert.match(media.useProfileImage(peerId, "banner", true), /^data:image\/gif/);
     assert.deepEqual(names.useRenderedNameStyle(peerId), style);
-    const surface = media.useProfileSurfaceStyle(peerId);
+    const { style: surface, "data-vc-lad-hide-banner": hidden } = media.useProfileSurfaceProps(peerId);
+    assert.equal(hidden, "");
+    assert.match(media.useProfileSurfaceProps(peerId, undefined, "theme-dark user-profile-modal-v2").style.backgroundImage, /61deg/);
+    assert.equal(media.useProfileBanner({ userId: peerId }, undefined, true, "native"), null);
+    assert.equal(media.useProfileBanner({ userId: peerId }, { imageUri: "preview" }, true, "preview"), "preview");
     assert.match(surface.backgroundImage, /linear-gradient\(132deg,#5865f266 0%,#33ff9966 40%,#eb459e66 100%\)/);
     assert.match(surface.backgroundImage, /url\("data:image\/gif/);
-    assert.doesNotMatch(media.useProfileSurfaceStyle(peerId, null).backgroundImage, /132deg/);
+    assert.doesNotMatch(media.useProfileSurfaceProps(peerId, null).style.backgroundImage, /132deg/);
     globalThis.testWebpack.AccessibilityStore.useReducedMotion = true;
-    assert.match(media.useProfileSurfaceStyle(peerId).backgroundImage, /url\("data:image\/png/);
+    assert.match(media.useProfileSurfaceProps(peerId).style.backgroundImage, /url\("data:image\/png/);
     globalThis.testWebpack.AccessibilityStore.useReducedMotion = false;
+    const old = await send(origin + "/v3/looks", { headers: peerHeaders }).then(response => response.json());
+    const priorLook = old.looks.find(x => x.userId === peerId).look;
+    assert.deepEqual(priorLook.gradient, gradient);
+    assert.equal(priorLook.bannerHidden, undefined);
+    assert.equal(priorLook.fullProfileGradient, undefined);
+    assert.equal(priorLook.splitProfileGradients, undefined);
     const projected = await send(origin + "/v2/looks", { headers: peerHeaders }).then(response => response.json());
     const previousShape = projected.looks.find(x => x.userId === peerId).look;
     assert.deepEqual(previousShape.colors, colors);
@@ -475,18 +494,18 @@ test("full looks publish and render all cosmetics, then clear without touching D
     const rendered = wearables.useLocalDisplayProfile(originalProfile, peerId);
     assert.deepEqual(rendered.themeColors, colors);
     assert.equal(rendered.primaryColor, colors[0]);
-    assert.match(rendered.getBannerURL({ canAnimate: false }), /^data:image\/png/);
+    assert.equal(rendered.getBannerURL({ canAnimate: false }), null);
     assert.equal(originalProfile.getBannerURL(), "native-banner");
     assert.equal(wearables.getLocalProfileItem(effect.skuId), undefined);
     assert.equal(wearables.getLocalProfileItem(rendered.profileEffect.skuId).effects[0].src, effect.effects[0].src);
     assert.equal(wearables.getLocalProfileItem(rendered.profileFrame.skuId).skuId, frame.skuId);
 
     await sync.changeRelaySharing(true);
-    await media.setAppearance(ownId, { avatar: gif, banner: gif, background: gif, gradient, backgroundShade });
+    await media.setAppearance(ownId, { avatar: gif, banner: gif, background: gif, gradient, backgroundShade, ...variants });
     await names.setLocalNameStyle(ownId, style);
     await Promise.all([effect, nameplate, frame].map(item => wearables.setLocalWearable(ownId, item.type, item)));
     await state.setSelection(ownId, { version: 1, kind: "local", filename: "shared.png", image: files.decoration });
-    const snapshot = () => send(origin + "/v3/looks", { headers: peerHeaders }).then(r => r.json());
+    const snapshot = () => send(origin + "/v4/looks", { headers: peerHeaders }).then(r => r.json());
     const ownLook = async () => (await snapshot()).looks.find(x => x.userId === ownId)?.look;
     await until(async () => !!(await ownLook())?.decoration);
     assert.deepEqual(await ownLook(), look);
@@ -498,7 +517,7 @@ test("full looks publish and render all cosmetics, then clear without touching D
     assert.match(media.useProfileImage(ownId, "banner", false), /^data:image\/png/);
     await wearables.applyLocalLook(ownId);
     assert.equal(media.useProfileImage(ownId, "banner", false), undefined);
-    assert.equal(media.useProfileSurfaceStyle(ownId), undefined);
+    assert.equal(media.useProfileSurfaceProps(ownId).style, undefined);
     await sync.disconnectRelay();
     assert.equal(media.useProfileImage(peerId, "banner", false), undefined);
     assert.equal(names.useRenderedNameStyle(peerId), undefined);
@@ -506,7 +525,7 @@ test("full looks publish and render all cosmetics, then clear without touching D
 
 for (const httpsProxy of [false, true]) {
     test(httpsProxy ? "Vesktop signs behind a public HTTPS proxy and syncs to its HTTP upstream"
-        : "the public relay connects and shares the current avatar after one verified Discord sign-in", async t => {
+        : "the public relay connects after Discord sign-in and only uploads after sharing is enabled", async t => {
         const { mkdtemp, rm } = await import("node:fs/promises");
         const { join } = await import("node:path");
         const { tmpdir } = await import("node:os");
@@ -531,11 +550,13 @@ for (const httpsProxy of [false, true]) {
         const send = (url, opts) => wire(url.replace("https:", "http:"), opts);
         let credential;
         let synced = false;
+        let receivedSnapshot = false;
         const originalFetch = globalThis.fetch;
         const originalWeb = globalThis.IS_WEB;
         globalThis.IS_WEB = true;
         globalThis.fetch = async (url, options) => {
             const response = await send(url, options);
+            if (url.endsWith("/v4/looks") && response.ok) receivedSnapshot = true;
             if (url.endsWith("/v1/auth/claim") && response.status === 200) credential = (await response.clone().json()).key;
             if (url.endsWith("/v1/me") && options.method === "POST" && response.status === 200) {
                 assert.equal(!!options.headers["X-Relay-Proof"], httpsProxy);
@@ -570,9 +591,13 @@ for (const httpsProxy of [false, true]) {
             state: new URL(pair.authorizeUrl).searchParams.get("state") });
         assert.equal((await send(origin + "/oauth/discord/callback?" + query)).status, 200);
         assert.equal(await sync.claimRelayVerification(pair, new AbortController().signal), true);
-        assert.equal(sync.useSyncStatus().share, true);
+        assert.equal(sync.useSyncStatus().share, false);
+        for (let i = 0; i < 80 && !receivedSnapshot; i++) await new Promise(resolve => setTimeout(resolve, 20));
+        assert.ok(receivedSnapshot);
+        assert.equal(synced, false);
+        await sync.changeRelaySharing(true);
         for (let i = 0; i < 80 && !synced; i++) await new Promise(resolve => setTimeout(resolve, 20));
-        assert.ok(synced, "An already-equipped avatar automatically synced after verification.");
+        assert.ok(synced, "An already-equipped avatar syncs after an explicit opt-in.");
         await sync.disconnectRelay();
         assert.equal((await send(origin + "/v1/looks", { headers: { Authorization: "Bearer " + credential } })).status, 401);
         assert.match(state.useAccountUrl({ id: ownId }), /^data:image\/png/);
@@ -637,7 +662,7 @@ test("the approved Vesktop bridge syncs a signed plain HTTP look without exposin
 
     await assert.rejects(requestHttpRelay(bridgeEvent, { origin, method: "GET", path: "//example.com" }), /Invalid relay route/);
     await assert.rejects(requestHttpRelay(bridgeEvent, { origin: "http://127.0.0.1:8123", method: "GET", path: "/v1/info" }), /not approved/);
-    await assert.rejects(requestHttpRelay(bridgeEvent, { origin, method: "GET", path: "/v3/looks", key: ownId + "." + "a".repeat(64) }), /signed credential/);
+    await assert.rejects(requestHttpRelay(bridgeEvent, { origin, method: "GET", path: "/v4/looks", key: ownId + "." + "a".repeat(64) }), /signed credential/);
     await assert.rejects(requestHttpRelay({ senderFrame: { url: "https://evil.example/", parent: null } },
         { origin, method: "GET", path: "/v1/info" }), /Unexpected Discord frame/);
 
@@ -645,7 +670,7 @@ test("the approved Vesktop bridge syncs a signed plain HTTP look without exposin
     state.start();
     await state.loadCurrent();
     await media.loadAppearance();
-    await media.setAppearance(ownId, { background: new Blob([png]), colors: [0x345678, 0xabcdef] });
+    await media.setAppearance(ownId, { background: new Blob([png]), bannerHidden: true, colors: [0x345678, 0xabcdef] });
     await state.setSelection(ownId, { version: 1, kind: "local", filename: "shared.png", image: new Blob([png]) });
     assert.equal(await sync.inspectRelay(origin), "discord");
     const pair = await sync.beginRelayVerification(origin);
@@ -656,10 +681,12 @@ test("the approved Vesktop bridge syncs a signed plain HTTP look without exposin
         state: new URL(pair.authorizeUrl).searchParams.get("state") });
     assert.equal((await relayFetch(server)(origin + "/oauth/discord/callback?" + query)).status, 200);
     assert.equal(await sync.claimRelayVerification(pair, new AbortController().signal), true);
-    for (let i = 0; i < 80 && !posted.some(row => row.path === "/v3/me" && row.status === 200 && row.signed); i++) {
+    assert.equal(sync.useSyncStatus().share, false);
+    await sync.changeRelaySharing(true);
+    for (let i = 0; i < 80 && !posted.some(row => row.path === "/v4/me" && row.status === 200 && row.signed); i++) {
         await new Promise(resolve => setTimeout(resolve, 20));
     }
-    assert.ok(posted.some(row => row.path === "/v3/me" && row.status === 200 && row.signed));
+    assert.ok(posted.some(row => row.path === "/v4/me" && row.status === 200 && row.signed));
     server.emit("close");
     server = createRelay({}, { oauth });
     await sync.disconnectRelay();
@@ -693,4 +720,309 @@ test("the approved native relay hostname connects to a pinned public address and
     globalThis.testDns = async (_host, family) => family === 4 ? ["127.0.0.1", "169.254.169.254"] : ["::1", "fd00::1"];
     await assert.rejects(requestHttpRelay(frame, input), /does not resolve to a public IP/);
     assert.equal(seen.length, 1);
+});
+
+test("saved looks persist per account and reload the full staged appearance without wearing it", async t => {
+    const { saveLookPreset, listLookPresets, prepareLookPreset, deleteLookPreset } =
+        await import("../src/userplugins/localAvatarDecorations/lookPresets.ts");
+    const { mergeWardrobeDraft } = await import("../src/userplugins/localAvatarDecorations/wardrobeDraft.ts");
+    const first = "preset-owner";
+    const second = "preset-other";
+    userId = first;
+    state.start();
+    t.after(() => state.stop());
+    const live = { equipped: {}, appearance: { background: new Blob([png]) } };
+    const gradient = { angle: 90, stops: [{ at: 0, color: 0xabcdef }, { at: 100, color: 0x121212 }] };
+    const nameStyle = { fontId: 11, effectId: 2, colors: [1, 2] };
+    const nameplate = { type: 2, skuId: "123456789012345678", asset: "nameplates/hello" };
+    const chosen = mergeWardrobeDraft(live, {
+        picks: { 0: { type: 0, item: { type: 0, selection: { version: 1, kind: "local", filename: "lace.png", image: new Blob([png]) } } },
+            2: { type: 2, item: { type: 2, item: nameplate } } },
+        nameStyle, appearance: { banner: new Blob([png]), gradient, splitProfileGradients: true, fullProfileGradient: { ...gradient, angle: 45 },
+            bannerHidden: true, backgroundShade: 25 }
+    });
+    const [entry] = await saveLookPreset(first, " Evening ", chosen);
+    assert.equal(entry.name, "Evening");
+    userId = second;
+    assert.deepEqual(await listLookPresets(second), []);
+    assert.deepEqual(await listLookPresets(first), []);
+    await deleteLookPreset(first, entry.id);
+    userId = first;
+    assert.equal((await listLookPresets(first))[0].id, entry.id);
+    const prepared = await prepareLookPreset((await listLookPresets(first))[0].look);
+    assert.deepEqual(prepared.skipped, []);
+    assert.equal(prepared.draft.picks[0].item.selection.filename, "lace.png");
+    assert.deepEqual(prepared.draft.picks[2].item.item, nameplate);
+    assert.deepEqual(prepared.draft.nameStyle, nameStyle);
+    assert.equal(prepared.draft.appearance.bannerHidden, true);
+    assert.equal(prepared.draft.appearance.fullProfileGradient.angle, 45);
+    assert.match(prepared.draft.images.banner.staticUrl, /^data:image\/png/);
+    assert.match(prepared.draft.images.background.staticUrl, /^data:image\/png/);
+    assert.equal(state.getActive(), undefined);
+    assert.deepEqual(await deleteLookPreset(first, entry.id), []);
+});
+
+test("saved looks skip unreadable banner files and unavailable gallery art without clearing those slots", async t => {
+    const { prepareLookPreset } = await import("../src/userplugins/localAvatarDecorations/lookPresets.ts");
+    const { mergeWardrobeDraft } = await import("../src/userplugins/localAvatarDecorations/wardrobeDraft.ts");
+    blocked = true;
+    t.after(() => { blocked = false; });
+    const valid = new Blob([png]);
+    const selected = { version: 1, kind: "local", filename: "kept", image: valid };
+    const look = await prepareLookPreset({
+        avatar: { version: 1, kind: "gallery", url: "https://discord-decoration.art/decorations/missing.png", label: "missing" },
+        appearance: { banner: new Blob(["broken"]), background: valid, bannerHidden: true },
+        equipped: {},
+        nameStyle: { fontId: 11, effectId: 1, colors: [1] }
+    });
+    assert.deepEqual(look.skipped.sort(), ["avatar decoration", "banner"]);
+    const resolved = mergeWardrobeDraft({ avatar: selected, appearance: { banner: valid }, equipped: {} }, look.draft);
+    assert.equal(resolved.avatar, selected);
+    assert.equal(resolved.appearance.banner, valid);
+    assert.equal(resolved.appearance.background, valid);
+    assert.equal(resolved.appearance.bannerHidden, undefined);
+    assert.deepEqual(resolved.nameStyle.colors, [1]);
+});
+
+test("failed batch writes leave the entire look unchanged and successful writes notify after all slots commit", async t => {
+    const appearance = await import("../src/userplugins/localAvatarDecorations/appearance.ts");
+    const names = await import("../src/userplugins/localAvatarDecorations/nameStyles.ts");
+    const wearables = await import("../src/userplugins/localAvatarDecorations/wearables.ts");
+    userId = "atomic-look";
+    state.start();
+    t.after(() => {
+        batchWriteError = undefined;
+        appearance.clearAppearance();
+        names.clearLocalNameStyle();
+        wearables.clearLocalWearables();
+        state.stop();
+    });
+    await Promise.all([state.loadCurrent(), appearance.loadAppearance(), names.loadLocalNameStyle(), wearables.loadLocalWearables()]);
+    const old = { colors: [1, 2] };
+    await appearance.setAppearance(userId, old);
+    const card = { type: 2, skuId: "123456789012345678", asset: "plates/example" };
+    const nameStyle = { fontId: 11, effectId: 1, colors: [3] };
+    const avatar = { version: 1, kind: "local", filename: "new.png", image: new Blob([png]) };
+    const changes = () => ({ avatar, equipped: { 2: card }, nameStyle, appearance: { colors: [4, 5] } });
+    batchWriteError = new Error("QuotaExceededError");
+    await assert.rejects(wearables.saveLocalLook(userId, changes), /QuotaExceededError/);
+    assert.deepEqual(appearance.getAppearance().saved.colors, old.colors);
+    assert.equal(names.getOwnStyle(), undefined);
+    assert.deepEqual(wearables.getOwnItems(), {});
+    assert.equal(state.getActive(), undefined);
+    assert.equal(db.has("localAvatarDecorations:v1:" + userId), false);
+
+    batchWriteError = undefined;
+    const observed = [];
+    const listener = () => observed.push([
+        state.getActive()?.selection.filename, wearables.getOwnItems()?.[2]?.skuId,
+        names.getOwnStyle()?.colors[0], appearance.getAppearance()?.saved.colors
+    ]);
+    const unsubscribe = [state.subscribeActive(listener), wearables.subscribeWearables(listener),
+        names.subscribeNameStyle(listener), appearance.subscribeAppearance(listener)];
+    t.after(() => unsubscribe.forEach(fn => fn()));
+    assert.deepEqual(await wearables.saveLocalLook(userId, changes), { saved: true, skipped: [] });
+    assert.deepEqual(observed, [["new.png", card.skuId, 3, [4, 5]]]);
+});
+
+test("applying a draft skips an avatar decoration that disappeared after preset loading and keeps the remaining edits", async t => {
+    const appearance = await import("../src/userplugins/localAvatarDecorations/appearance.ts");
+    const names = await import("../src/userplugins/localAvatarDecorations/nameStyles.ts");
+    const wearables = await import("../src/userplugins/localAvatarDecorations/wearables.ts");
+    const { prepareLookPreset } = await import("../src/userplugins/localAvatarDecorations/lookPresets.ts");
+    userId = "atomic-unavailable";
+    state.start();
+    t.after(() => {
+        blocked = false;
+        appearance.clearAppearance();
+        names.clearLocalNameStyle();
+        wearables.clearLocalWearables();
+        state.stop();
+    });
+    await state.loadCurrent();
+    const previous = { version: 1, kind: "local", filename: "previous.png", image: new Blob([png]) };
+    assert.equal(await state.setSelection(userId, previous), true);
+    const nameStyle = { fontId: 11, effectId: 1, colors: [5] };
+    const banner = new Blob([png]);
+    await appearance.setAppearance(userId, { banner });
+    const preset = await prepareLookPreset({
+        avatar: { version: 1, kind: "gallery", url: "https://discord-decoration.art/decorations/example.png", label: "Example" },
+        appearance: { colors: [3, 4], banner }, equipped: {}, nameStyle
+    });
+    assert.deepEqual(preset.skipped, []);
+    blocked = true;
+    const applied = await wearables.saveLocalLook(userId, () => ({
+        avatar: preset.draft.picks[0].item.selection,
+        appearance: { banner: new Blob(["broken after import"]), colors: [3, 4] },
+        nameStyle
+    }), true);
+    assert.equal(applied.saved, true);
+    assert.deepEqual(applied.skipped.sort(), ["avatar decoration", "banner"]);
+    assert.equal(state.getActive().selection.filename, "previous.png");
+    assert.deepEqual(names.getOwnStyle(), nameStyle);
+    assert.deepEqual(appearance.getAppearance().saved.colors, [3, 4]);
+    assert.deepEqual(await appearance.getAppearance().saved.banner.arrayBuffer(), await banner.arrayBuffer());
+});
+
+test("disconnect clears a key-mode relay look even while publishing is paused for Apply", async t => {
+    const sync = await import("../src/userplugins/localAvatarDecorations/relayClient.ts");
+    const { createRelay, digestKey } = await import("../relay/server.mjs");
+    const { relayFetch } = await import("./relay-wire.mjs");
+    const id = "1220513974750806200", peer = "1220513974750806201";
+    const ownKey = id + "." + "a".repeat(64), peerKey = peer + "." + "b".repeat(64);
+    const origin = "http://127.0.0.1:8787";
+    const server = createRelay({ [id]: digestKey(ownKey), [peer]: digestKey(peerKey) });
+    const send = relayFetch(server), original = globalThis.fetch, originalWeb = globalThis.IS_WEB;
+    globalThis.IS_WEB = true;
+    globalThis.fetch = send;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    t.after(() => {
+        release();
+        sync.clearRelaySession();
+        state.stop();
+        globalThis.fetch = original;
+        globalThis.IS_WEB = originalWeb;
+        server.emit("close");
+    });
+    userId = id;
+    state.start();
+    await state.loadCurrent();
+    await state.setSelection(id, { version: 1, kind: "decor", hash: "a".repeat(32), animated: false, label: "Demo" });
+    await sync.connectRelay(origin, ownKey);
+    await sync.changeRelaySharing(true);
+    const peek = () => send(origin + "/v4/looks", { headers: { Authorization: "Bearer " + peerKey } }).then(r => r.json());
+    const hasShared = async () => (await peek()).looks.some(entry => entry.userId === id);
+    for (let i = 0; i < 80 && !await hasShared(); i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(await hasShared());
+    const pending = sync.publishAfterApply(() => gate);
+    assert.equal(await sync.disconnectRelay(), undefined);
+    assert.equal(await hasShared(), false);
+    release();
+    await pending;
+});
+
+async function shareFixture(t, id) {
+    const media = await import("../src/userplugins/localAvatarDecorations/appearance.ts");
+    const sync = await import("../src/userplugins/localAvatarDecorations/relayClient.ts");
+    const { createRelay, digestKey } = await import("../relay/server.mjs");
+    const { relayFetch } = await import("./relay-wire.mjs");
+    const peer = "1220513974750806208";
+    const ownKey = id + "." + "a".repeat(64), peerKey = peer + "." + "b".repeat(64);
+    const origin = "http://127.0.0.1:8787";
+    const server = createRelay({ [id]: digestKey(ownKey), [peer]: digestKey(peerKey) });
+    const send = relayFetch(server), original = globalThis.fetch, originalWeb = globalThis.IS_WEB;
+    globalThis.IS_WEB = true;
+    globalThis.fetch = send;
+    userId = id;
+    state.start();
+    t.after(() => {
+        sync.clearRelaySession();
+        media.clearAppearance();
+        state.stop();
+        globalThis.fetch = original;
+        globalThis.IS_WEB = originalWeb;
+        server.emit("close");
+    });
+    await Promise.all([state.loadCurrent(), media.loadAppearance()]);
+    const visible = async () => (await send(origin + "/v4/looks", {
+        headers: { Authorization: "Bearer " + peerKey }
+    }).then(response => response.json())).looks.find(entry => entry.userId === id);
+    const until = async check => {
+        for (let i = 0; i < 100; i++) {
+            if (await check()) return;
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        assert.fail("Timed out waiting for the shared look.");
+    };
+    return { send, origin, ownKey, visible, until, media, sync };
+}
+
+test("a locally valid animation beyond the relay budget only omits that slot", async t => {
+    const id = "1220513974750806210";
+    const { origin, ownKey, visible, until, media, sync } = await shareFixture(t, id);
+    const originalBitmap = globalThis.createImageBitmap, originalDocument = globalThis.document;
+    globalThis.createImageBitmap = async () => ({ width: 1, height: 1, close() {} });
+    globalThis.document = { createElement: () => ({ getContext: () => ({ drawImage() {} }),
+        toDataURL: () => "data:image/png;base64," + png.toString("base64") }) };
+    t.after(() => {
+        globalThis.createImageBitmap = originalBitmap;
+        globalThis.document = originalDocument;
+    });
+    await media.setAppearance(id, { colors: [1, 2] });
+    await sync.connectRelay(origin, ownKey);
+    await sync.changeRelaySharing(true);
+    await until(async () => !!(await visible())?.look.colors);
+    const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+    const repeated = new Blob([gif.subarray(0, 19), ...Array(301).fill(gif.subarray(19, -1)), gif.subarray(-1)], { type: "image/gif" });
+    assert.equal(await media.setAppearance(id, { banner: repeated, colors: [3, 4] }), true);
+    assert.ok(media.getAppearance().banner.animatedUrl);
+    await until(() => /Not shared: banner/.test(sync.useSyncStatus().detail));
+    assert.deepEqual((await visible()).look.colors, [3, 4]);
+    assert.equal((await visible()).look.banner, undefined);
+});
+
+test("sharing off waits for an upload already on the wire and clears after it arrives", async t => {
+    const id = "1220513974750806211";
+    const { send, origin, ownKey, visible, until, media, sync } = await shareFixture(t, id);
+    let release, entered, posted, clears = 0;
+    const gate = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { entered = resolve; });
+    t.after(release);
+    globalThis.fetch = async (url, opts) => {
+        if (new URL(url).pathname === "/v2/me" && opts.method === "POST") {
+            entered();
+            await gate;
+            // A native bridge upload can't be cancelled by the renderer once on the wire.
+            const response = await send(url, { ...opts, signal: undefined });
+            posted = response.status;
+            return response;
+        }
+        if (new URL(url).pathname === "/v1/me/clear") clears++;
+        return send(url, opts);
+    };
+    await media.setAppearance(id, { colors: [1, 2] });
+    await sync.connectRelay(origin, ownKey);
+    await sync.changeRelaySharing(true);
+    await started;
+    const stopped = sync.changeRelaySharing(false);
+    await until(() => db.get("localAvatarDecorations:relay:v1:" + id)?.share === false);
+    assert.equal(clears, 0);
+    release();
+    assert.equal(await stopped, undefined);
+    assert.equal(posted, 200);
+    assert.equal(clears, 1);
+    assert.equal(await visible(), undefined);
+});
+
+test("gallery downloads retry with a delay while a partial look stays shared", async t => {
+    const id = "1220513974750806212";
+    const { send, visible, origin, ownKey, until, media, sync } = await shareFixture(t, id);
+    const originalTimeout = globalThis.setTimeout, originalNow = Date.now;
+    let offset = 0;
+    Date.now = () => originalNow() + offset;
+    globalThis.setTimeout = (work, delay, ...args) => originalTimeout(work, delay === 12_000 ? 50 : delay, ...args);
+    t.after(() => { globalThis.setTimeout = originalTimeout; Date.now = originalNow; });
+    let galleryReady = false, galleryFetches = 0, renewals = 0;
+    globalThis.fetch = async (url, opts) => {
+        if (new URL(url).hostname === "discord-decoration.art") {
+            galleryFetches++;
+            return galleryReady ? new Response(png, { headers: { "content-type": "image/png" } }) : new Response(null, { status: 503 });
+        }
+        if (/^\/v1\/me\/[a-f0-9]{32}$/.test(new URL(url).pathname)) renewals++;
+        return send(url, opts);
+    };
+    await state.setSelection(id, { version: 1, kind: "gallery", url: "https://discord-decoration.art/decorations/example.png", label: "Example" });
+    await media.setAppearance(id, { colors: [1, 2] });
+    await sync.connectRelay(origin, ownKey);
+    await sync.changeRelaySharing(true);
+    await until(async () => !!(await visible())?.look.colors);
+    await until(() => renewals >= 2);
+    assert.equal(galleryFetches, 1);
+    assert.equal((await visible()).look.decoration, undefined);
+    galleryReady = true;
+    offset = 24_000;
+    await until(async () => (await visible())?.look.decoration?.kind === "file");
+    assert.equal(galleryFetches, 2);
+    assert.deepEqual((await visible()).look.colors, [1, 2]);
 });

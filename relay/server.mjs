@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 
 import { MAX_IMAGE_BYTES, readCustomDecoration } from "../src/userplugins/localAvatarDecorations/assets.ts";
 import { checkRelayAnimation } from "../src/userplugins/localAvatarDecorations/relayImages.ts";
-import { FULL_LOOK_JSON_BYTES, FULL_LOOK_SLOTS, unpackLook, parseAssetLook, RELAY_LEASE_MS, RELAY_MEMBER_LIMIT, relayKey, relayRevision, relayUserId } from "../src/userplugins/localAvatarDecorations/relayProtocol.ts";
+import { FULL_LOOK_JSON_BYTES, FULL_LOOK_SLOTS, RELAY_LOOK_VERSION, unpackLook, parseAssetLook, RELAY_LEASE_MS, RELAY_MEMBER_LIMIT, relayKey, relayRevision, relayUserId } from "../src/userplugins/localAvatarDecorations/relayProtocol.ts";
 
 import { relayPublicKey } from "../src/userplugins/localAvatarDecorations/relayProof.ts";
 
@@ -114,12 +114,13 @@ export function createRelay(members, { now = Date.now, leaseMs = RELAY_LEASE_MS,
                 res.setHeader("Vary", "Origin");
             }
             const callback = path === DISCORD_CALLBACK || path?.startsWith(DISCORD_CALLBACK + "?");
-            const extended = path?.startsWith("/v3/");
-            const fullUpload = path === "/v2/me" || path === "/v3/me";
+            const variants = path?.startsWith("/v4/");
+            const extended = variants || path?.startsWith("/v3/");
+            const fullUpload = path === "/v2/me" || path === "/v3/me" || path === "/v4/me";
             const fullArt = /^\/v[23]\/art\/[0-9]{16,22}\/[a-f0-9]{32}\/(?:decoration|avatar|banner)$/.test(path) ||
                 /^\/v3\/art\/[0-9]{16,22}\/[a-f0-9]{32}\/background$/.test(path);
             const mutation = fullUpload || path === "/v1/me" || path === "/v1/me/clear" || /^\/v1\/me\/[a-f0-9]{32}$/.test(path);
-            const known = path === "/v1/info" || path === "/v1/looks" || path === "/v2/looks" || path === "/v3/looks" || fullArt || mutation ||
+            const known = path === "/v1/info" || path === "/v1/looks" || path === "/v2/looks" || path === "/v3/looks" || path === "/v4/looks" || fullArt || mutation ||
                 oauth && (callback || path === "/v1/auth/start" || path === "/v1/auth/claim" || path === "/v1/auth/logout") ||
                 /^\/v1\/art\/[0-9]{16,22}\/[a-f0-9]{32}$/.test(path);
             if (!known) throw new HttpError(404);
@@ -140,7 +141,7 @@ export function createRelay(members, { now = Date.now, leaseMs = RELAY_LEASE_MS,
             }
             if (req.method === "GET" || !fullUpload && path !== "/v1/me" && path !== "/v1/auth/start") requireEmptyBody(req);
             const key = req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.slice(7) : "";
-            if (path === "/v1/info" && req.method === "GET") return json(res, 200, { mode: oauth ? "discord" : "key", writes: "post", fullLook: 3, proofEpoch: proof?.epoch });
+            if (path === "/v1/info" && req.method === "GET") return json(res, 200, { mode: oauth ? "discord" : "key", writes: "post", fullLook: RELAY_LOOK_VERSION, proofEpoch: proof?.epoch });
             if (oauth && callback && req.method === "GET") {
                 if (!rateOK("oauth-callback", 36)) throw new HttpError(429);
                 const params = new URLSearchParams(path.slice(DISCORD_CALLBACK.length + 1));
@@ -195,11 +196,15 @@ export function createRelay(members, { now = Date.now, leaseMs = RELAY_LEASE_MS,
             }
             expire();
 
-            if ((path === "/v1/looks" || path === "/v2/looks" || path === "/v3/looks") && req.method === "GET") {
+            if ((path === "/v1/looks" || path === "/v2/looks" || path === "/v3/looks" || path === "/v4/looks") && req.method === "GET") {
                 const full = path !== "/v1/looks";
                 return json(res, 200, { userId: id, looks: [...looks].flatMap(([userId, entry]) => {
                     let look = full ? entry.full ?? { decoration: entry.look } : entry.look;
-                    if (full && !extended) {
+                    if (full && !variants) {
+                        const { bannerHidden, splitProfileGradients, fullProfileGradient, ...compatible } = look;
+                        look = Object.values(compatible).some(value => value !== undefined) ? compatible : undefined;
+                    }
+                    if (look && full && !extended) {
                         const { gradient, background, backgroundShade, ...compatible } = look;
                         look = Object.values(compatible).some(value => value !== undefined) ? compatible : undefined;
                     }
@@ -231,7 +236,8 @@ export function createRelay(members, { now = Date.now, leaseMs = RELAY_LEASE_MS,
                         const bytes = await bodyBytes(req, 4 + FULL_LOOK_JSON_BYTES + (FULL_LOOK_SLOTS.length - (extended ? 0 : 1)) * MAX_IMAGE_BYTES);
                         if (signedDigest && bodyDigest(bytes) !== signedDigest) throw new HttpError(400);
                         const unpacked = unpackLook(bytes, MAX_IMAGE_BYTES);
-                        if (!unpacked || !extended && (unpacked.look.background || unpacked.look.gradient)) throw new HttpError(400);
+                        if (!unpacked || !extended && (unpacked.look.background || unpacked.look.gradient) ||
+                            !variants && (unpacked.look.bannerHidden || unpacked.look.splitProfileGradients)) throw new HttpError(400);
                         full = unpacked.look;
                         look = full.decoration;
                         artwork = {};

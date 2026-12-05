@@ -98,7 +98,7 @@ export const RelaySettings = ErrorBoundary.wrap(() => {
             </div>
             {status.peers != null && <p className="vc-lad-muted">{status.peers} fwiends sharing their looks</p>}
         </> : pairing ? <>
-            <p>Use the same Discord account as Vesktop. Once verified, your current avatar decoration will sync automatically.</p>
+            <p>Use the same Discord account as Vesktop. After verification, turn on Share my look if you want to share your wardrobe across this relay.</p>
             <div className="vc-lad-actions">
                 <LinkButton href={pairing.authorizeUrl} variant="primary" rel="noopener noreferrer"
                     onClick={event => {

@@ -9,6 +9,8 @@ import { avatarEntry, getDiscordImageSources, MAX_IMAGE_DIMENSION, parseGalleryD
 import type { DiscordReference, ImageSources, Selection } from "./assets";
 import { getDecorImageSources } from "./decor";
 import { recordRecent } from "./history";
+import { notifyLookListeners, pendingLookWrites, queueLookWrite } from "./lookWrites";
+import type { PreparedLookWrite } from "./lookWrites";
 
 const storageKey = (userId: string) => "localAvatarDecorations:v1:" + userId;
 const listeners = new Set<() => void>();
@@ -26,7 +28,6 @@ interface Active {
 let active: Active | undefined;
 let generation = 0;
 let latestRequest = 0;
-let writes: Promise<unknown> = Promise.resolve();
 let enabled = false;
 
 export function currentUserId() {
@@ -43,7 +44,7 @@ export function isEnabled() {
 
 function notify(next?: Active) {
     active = next;
-    for (const listener of listeners) listener();
+    notifyLookListeners(listeners);
 }
 
 export function subscribeActive(listener: () => void) {
@@ -203,7 +204,7 @@ export async function loadCurrent() {
     if (!enabled || !userId) return;
 
     try {
-        await writes;
+        await pendingLookWrites();
         const saved = await DataStore.get<{ selection: Selection; }>(storageKey(userId));
         if (ticket !== generation || userId !== currentUserId()) return;
         if (!saved || saved.selection.version !== 1) {
@@ -224,6 +225,8 @@ export function start() {
     void loadCurrent();
 }
 
+export const getLookGeneration = () => generation;
+
 export function clearSession() {
     ++generation;
     notify();
@@ -234,28 +237,36 @@ export function stop() {
     clearSession();
 }
 
+function publishSelection(next?: Active) {
+    notify(next);
+    if (next) {
+        const thumbnail = next.sources.staticUrl.length < 128_000 ? next.sources.staticUrl : undefined;
+        void recordRecent(next.userId, avatarEntry(next.selection, next.label, thumbnail));
+    }
+}
+
+export async function prepareSelectionWrite(userId: string, selection?: Selection): Promise<PreparedLookWrite> {
+    const next = selection && makeActive(userId, selection, await renderSources(selection, true));
+    return {
+        entry: [storageKey(userId), selection ? { selection } : null],
+        publish: () => { ++generation; publishSelection(next); }
+    };
+}
+
 export async function setSelection(userId: string, selection?: Selection) {
     if (!enabled || userId !== currentUserId()) return false;
     const request = ++latestRequest;
     const scope = generation;
     const sources = selection ? await renderSources(selection, true) : undefined;
-    if (request !== latestRequest || scope !== generation || !enabled || userId !== currentUserId()) return false;
-
-    const ticket = ++generation;
-    const isCurrent = () => enabled && userId === currentUserId() && ticket === generation;
-    const job = writes.then(async () => {
+    const isCurrent = () => request === latestRequest && scope === generation && enabled && userId === currentUserId();
+    if (!isCurrent()) return false;
+    return queueLookWrite(async () => {
         if (!isCurrent()) return false;
         if (selection) await DataStore.set(storageKey(userId), { selection });
         else await DataStore.del(storageKey(userId));
         if (!isCurrent()) return false;
-        const next = selection && sources ? makeActive(userId, selection, sources) : undefined;
-        notify(next);
-        if (next) {
-            const thumbnail = next.sources.staticUrl.length < 128_000 ? next.sources.staticUrl : undefined;
-            void recordRecent(userId, avatarEntry(next.selection, next.label, thumbnail));
-        }
+        ++generation;
+        publishSelection(selection && sources ? makeActive(userId, selection, sources) : undefined);
         return true;
     });
-    writes = job.catch(() => {});
-    return job;
 }

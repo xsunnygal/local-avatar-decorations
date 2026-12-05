@@ -18,7 +18,7 @@ import { clearFavoritesSession, loadFavorites, setFavorite, useFavorites } from 
 import { clearHistorySession, loadHistory } from "./history";
 import { EmptyStarGlyph, FilledStarGlyph, ShirtGlyph } from "./icons";
 import type { NativeIconButton, NativeTooltip } from "./icons";
-import { clearAppearance, getProfileAvatar, loadAppearance, useProfileAvatar, useProfileBanner, useProfileImage, useProfileSurfaceStyle } from "./appearance";
+import { clearAppearance, getProfileAvatar, loadAppearance, useProfileAvatar, useProfileBanner, useProfileImage, useProfileSurfaceProps } from "./appearance";
 import { clearLocalNameStyle, loadLocalNameStyle, useRenderedNameStyle } from "./nameStyles";
 import { patches } from "./patches";
 import { clearRelaySession, loadRelay } from "./relayClient";
@@ -189,7 +189,7 @@ const plugin = definePlugin({
     AccountProfileAvatar,
     useProfileAvatar,
     useProfileBanner,
-    useProfileSurfaceStyle,
+    useProfileSurfaceProps,
     getLocalProfileItem,
 
     toolboxActions: {

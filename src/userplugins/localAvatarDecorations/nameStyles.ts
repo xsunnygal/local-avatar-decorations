@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { notifyLookListeners, pendingLookWrites, queueLookWrite } from "./lookWrites";
+import type { PreparedLookWrite } from "./lookWrites";
 import { usePeerLook } from "./appearance";
 import * as DataStore from "@api/DataStore";
 import { React } from "@webpack/common";
@@ -64,11 +66,10 @@ const keyFor = (id: string) => "localAvatarDecorations:nameStyle:v1:" + id;
 const subscribers = new Set<() => void>();
 let snapshot: { userId: string; style?: LocalNameStyle; } | undefined;
 let generation = 0;
-let writes: Promise<unknown> = Promise.resolve();
 
 function publish(next?: typeof snapshot) {
     snapshot = next;
-    for (const listener of subscribers) listener();
+    notifyLookListeners(subscribers);
 }
 
 export function subscribeNameStyle(listener: () => void) {
@@ -101,7 +102,7 @@ export async function loadLocalNameStyle() {
     if (snapshot?.userId !== userId) publish();
     if (!userId || !isEnabled()) return;
     try {
-        await writes;
+        await pendingLookWrites();
         const saved = await DataStore.get<LocalNameStyle>(keyFor(userId));
         if (ticket === generation && userId === currentUserId() && isEnabled()) {
             publish({ userId, style: isLocalNameStyle(saved) ? saved : undefined });
@@ -111,18 +112,21 @@ export async function loadLocalNameStyle() {
     }
 }
 
+export function prepareNameStyleWrite(userId: string, style?: LocalNameStyle): PreparedLookWrite {
+    if (style && !isLocalNameStyle(style)) throw new Error("Choose a supported font, effect, and color palette.");
+    return { entry: [keyFor(userId), style ?? null], publish: () => publish({ userId, style }) };
+}
+
 export function setLocalNameStyle(userId: string, style?: LocalNameStyle) {
     const ticket = generation;
     const isCurrent = () => ticket === generation && userId === currentUserId() && isEnabled();
-    const job = writes.then(async () => {
+    return queueLookWrite(async () => {
         if (!isCurrent()) return false;
-        if (style && !isLocalNameStyle(style)) throw new Error("Choose a supported font, effect, and color palette.");
+        const prepared = prepareNameStyleWrite(userId, style);
         if (style) await DataStore.set(keyFor(userId), style);
         else await DataStore.del(keyFor(userId));
         if (!isCurrent()) return false;
-        publish({ userId, style });
+        prepared.publish();
         return true;
     });
-    writes = job.catch(() => {});
-    return job;
 }

@@ -127,9 +127,24 @@ export const patches = [
     {
         find: "has-animated-banner",
         replacement: {
-            // Decorate the shared profile shell's inner surface, not the banner or frame.
-            match: /(?<=\{user:(\i),displayProfile:\i,[^{};]{1,450}pendingThemeColors:(\i)[^{};]{1,340}\}=\i,[^;]{1,1800};return[\s\S]{1,380}style:\{\.\.\.\i,\.\.\.\i[^}]{0,80}\}[^{};]{0,160}children:\(0,\i\.jsx\)\("div",\{className:[^{};]{1,140}?)(?=,children:\(0,\i\.jsx\))/,
-            replace: ",style:$self.useProfileSurfaceStyle($1?.id,$2)"
+            match: /(?<=\{user:(\i),displayProfile:\i,[^{};]{1,450}pendingThemeColors:(\i)[^{};]{1,340}\}=\i,[^;]{1,700}profileThemeClassName:(\i)[^;]{1,1100};return[\s\S]{1,380}style:\{\.\.\.\i,\.\.\.\i[^}]{0,80}\}[^{};]{0,160}children:\(0,\i\.jsx\)\("div",\{className:[^{};]{1,140}?)(?=,children:\(0,\i\.jsx\))/,
+            replace: ",...$self.useProfileSurfaceProps($1?.id,$2,$3)"
+        }
+    },
+    {
+        find: ".profileHeaderBannerContainer,children:",
+        replacement: {
+            // The full modal has a separate, opaque identity card on its left.
+            match: /(?<=\b\i=\{user:(\i),displayProfile:\i,[^{};]{1,330}avatarOverride:\i\},[^;]{1,400};return\(0,\i\.jsxs\)\("main",\{className:[^{};]{1,140}?,ref:\i,"aria-busy":\i)(?=,children:\[\(0,\i\.jsxs\)\("div",\{className:\i\.profileHeader,)/,
+            replace: ",...$self.useProfileSurfaceProps($1?.id)"
+        }
+    },
+    {
+        find: '"--custom-cutout-radius"',
+        replacement: {
+            // Keep the header geometry and avatar cutout, but mark the artwork and its solid fallback.
+            match: /(?<=children:\(0,\i\.jsxs?\)\("div",\{className:[^{};]{1,150}?,style:\{\.\.\.\i,backgroundImage:null!=\i[^;]{1,175}?backgroundColor:\i\})(?=,onMouseMove:)/,
+            replace: ',"data-vc-lad-banner-fill":""'
         }
     }
 ];

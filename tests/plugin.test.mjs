@@ -404,14 +404,15 @@ test("the rendering-only profile theme guard accepts local colors without changi
     assert.deepEqual(render({ ...native, canEditThemes: true }), [2, 3]);
 });
 
-test("the shared profile surface targets the inner card without changing the banner or frame styles", () => {
-    const patch = patches.find(patch => patch.replacement.replace?.includes("useProfileSurfaceStyle"));
-    const fixture = `function(o){let{user:u,displayProfile:p,themeType:t,pendingThemeColors:q,children:c}=o,s=(0,T.theme)({profile:p}),f={},g={},r=null;return(0,R.jsx)("div",{className:p?.banner&&"has-animated-banner",style:{...s,...f,...g},ref:r,children:(0,R.jsx)("div",{className:C(p,c),children:(0,R.jsx)(T.Body,{children:c})})})}`;
+test("the shared profile surface passes the theme type without changing banner or frame styles", () => {
+    const patch = patches.find(patch => patch.find === "has-animated-banner");
+    const fixture = `function(o){let{user:u,displayProfile:p,themeType:t,pendingThemeColors:q,children:c}=o,s=(0,T.theme)({profile:p}),{profileThemeStyle:d,profileThemeClassName:n}=s,f={},g={},r=null;return(0,R.jsx)("div",{className:p?.banner&&"has-animated-banner",style:{...d,...f,...g},ref:r,children:(0,R.jsx)("div",{className:C(p,c),children:(0,R.jsx)(T.Body,{children:c})})})}`;
     const native = { borderColor: "blue" };
     const surface = { backgroundImage: "linear-gradient(red, blue)" };
     const render = new Function("R", "T", "C", "plugin", "return (" + patchFixture(fixture, patch) + ")")(
-        { jsx: (node, props) => ({ node, props }) }, { theme: () => native, Body: "native body" },
-        () => "inner", { useProfileSurfaceStyle: (id, pending) => id === "self" && pending === undefined ? surface : undefined }
+        { jsx: (node, props) => ({ node, props }) }, { theme: () => ({ profileThemeStyle: native, profileThemeClassName: "user-profile-modal-v2" }), Body: "native body" },
+        () => "inner", { useProfileSurfaceProps: (id, pending, kind) =>
+            id === "self" && pending === undefined && kind === "user-profile-modal-v2" ? { style: surface } : {} }
     );
     const profile = render({ user: { id: "self" }, displayProfile: { banner: true } });
     assert.deepEqual(profile.props.style, native);
@@ -419,4 +420,54 @@ test("the shared profile surface targets the inner card without changing the ban
     assert.equal(profile.props.children.props.style, surface);
     assert.equal(profile.props.children.props.children.node, "native body");
     assert.equal(render({ user: { id: "self" }, pendingThemeColors: [1, 2] }).props.children.props.style, undefined);
+});
+
+test("modal identity card and banner fill patches keep the header geometry intact", () => {
+    const card = patches.find(patch => patch.find === ".profileHeaderBannerContainer,children:");
+    const banner = patches.find(patch => patch.find === '"--custom-cutout-radius"');
+    const cardFixture = `function(e){let u=e.user,p=e.profile,t=e.avatar,z={user:u,displayProfile:p,guildId:null,avatarOverride:t},a=e.ref;return(0,R.jsxs)("main",{className:C(u),ref:a,"aria-busy":t,children:[(0,R.jsxs)("div",{className:M.profileHeader,children:["avatar"]})]})}`;
+    const bannerFixture = `function(e){let t=e.src,n=e.color,h={};return(0,R.jsx)("div",{children:(0,R.jsxs)("div",{className:C(t),style:{...h,backgroundImage:null!=t?\`url(\${t})\`:void 0,backgroundColor:n},onMouseMove:e.move,children:[]})})}`;
+    const R = { jsx: (node, props) => ({ node, props }), jsxs: (node, props) => ({ node, props }) };
+    const renderCard = new Function("R", "C", "M", "plugin", "return (" + patchFixture(cardFixture, card) + ")")(
+        R, () => "card", { profileHeader: "header" },
+        { useProfileSurfaceProps: id => ({ "data-vc-lad-painted": id }) }
+    );
+    const rendered = renderCard({ user: { id: "self" }, ref: "keep-ref" });
+    assert.equal(rendered.props.ref, "keep-ref");
+    assert.equal(rendered.props["data-vc-lad-painted"], "self");
+    assert.deepEqual(rendered.props.children[0].props.children, ["avatar"]);
+    const renderBanner = new Function("R", "C", "plugin", "return (" + patchFixture(bannerFixture, banner) + ")")(R, () => "fill", {});
+    assert.equal(renderBanner({ color: "red" }).props.children.props["data-vc-lad-banner-fill"], "");
+    assert.equal(renderBanner({ color: "red" }).props.children.props.style.backgroundColor, "red");
+});
+
+test("wardrobe keeps staged selections for every category until one apply", async () => {
+    const { hasWardrobeDraft, mergeWardrobeDraft } = await import("../src/userplugins/localAvatarDecorations/wardrobeDraft.ts");
+    const nameStyle = { fontId: 11, effectId: 1, colors: [] };
+    const nameplate = { type: 2, skuId: "123456789012345678", asset: "plates/example" };
+    const appearance = { colors: [1, 2], bannerHidden: true };
+    const base = { equipped: { 2: nameplate }, nameStyle, appearance };
+    const selection = { version: 1, kind: "decor", hash: "a".repeat(32), animated: false, label: "Draft" };
+    const picks = { 0: { type: 0, item: { type: 0, selection } }, 2: { type: 2 } };
+    const draft = { picks, appearance: { splitProfileGradients: true }, nameStyle: undefined };
+    assert.equal(hasWardrobeDraft({}), false);
+    assert.equal(hasWardrobeDraft(draft), true);
+    assert.equal(hasWardrobeDraft({ nameStyle: undefined }), true);
+    const prospective = mergeWardrobeDraft(base, draft);
+    assert.deepEqual(prospective.avatar, selection);
+    assert.deepEqual(prospective.equipped, {});
+    assert.equal(prospective.nameStyle, undefined);
+    assert.deepEqual(prospective.appearance, { ...appearance, splitProfileGradients: true });
+    assert.deepEqual(mergeWardrobeDraft(base, {}), { ...base, avatar: undefined });
+    assert.equal(base.equipped[2], nameplate);
+    assert.equal(base.nameStyle, nameStyle);
+});
+
+test("resetting a staged profile image ignores any cached draft thumbnail", async () => {
+    const { selectProfileImage } = await import("../src/userplugins/localAvatarDecorations/wardrobeDraft.ts");
+    const worn = { staticUrl: "worn-banner" };
+    const pending = { banner: { staticUrl: "imported-banner" } };
+    assert.deepEqual(selectProfileImage("banner", {}, pending, worn), worn);
+    assert.deepEqual(selectProfileImage("banner", { banner: new Blob() }, pending, worn), pending.banner);
+    assert.equal(selectProfileImage("banner", { banner: undefined }, pending, worn), undefined);
 });

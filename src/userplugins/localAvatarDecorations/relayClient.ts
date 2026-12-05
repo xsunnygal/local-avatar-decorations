@@ -10,13 +10,13 @@ import { getAppearance, readProfileImage, setPeerLooks, subscribeAppearance } fr
 import type { PeerLook } from "./appearance";
 import { getOwnStyle, subscribeNameStyle } from "./nameStyles";
 import { getOwnItems, subscribeWearables } from "./wearables";
-import { getDiscordImageSources, MAX_IMAGE_BYTES, readCustomDecoration } from "./assets";
+import { getDiscordImageSources, MAX_IMAGE_BYTES, readCustomDecoration, wearableLabels } from "./assets";
 import type { ImageSources, Selection } from "./assets";
 import { getDecorImageSources } from "./decor";
 import { checkRelayAnimation } from "./relayImages";
 import { relayHex, relayProofEpoch, relayProofHeader, relayProofMessage, relayPublicKey } from "./relayProof";
-import { FULL_LOOK_SLOTS, FULL_SNAPSHOT_BYTES, lookHasFile, packLook, parseFullLook, isLoopbackRelay, parseAssetLook, RELAY_LEASE_MS, RELAY_MEMBER_LIMIT, RELAY_SNAPSHOT_BYTES, relayKey, relayOrigin, relayRevision, relayUserId } from "./relayProtocol";
-import type { AssetLook, LookSlot, PublishedFullLook, PublishedLook } from "./relayProtocol";
+import { FULL_LOOK_SLOTS, FULL_SNAPSHOT_BYTES, RELAY_LOOK_VERSION, lookHasFile, packLook, parseFullLook, isLoopbackRelay, parseAssetLook, RELAY_LEASE_MS, RELAY_MEMBER_LIMIT, RELAY_SNAPSHOT_BYTES, relayKey, relayOrigin, relayRevision, relayUserId } from "./relayProtocol";
+import type { AssetLook, FullLook, LookSlot, PublishedFullLook, PublishedLook } from "./relayProtocol";
 import { currentUserId, getActive, isEnabled, renderSources, setPeerSources, subscribeActive } from "./state";
 
 interface RelayConfig {
@@ -32,13 +32,13 @@ interface Session {
     config: RelayConfig;
     cancel: AbortController;
     peerCache: Map<string, { revision: string; look: PeerLook; complete: boolean; }>;
-    published?: { local: ReturnType<typeof localSnapshot>; revision: string; };
-    full?: boolean;
-    extended?: boolean;
-    nextExtendedProbe?: number;
+    published?: { local: ReturnType<typeof localSnapshot>; revision: string; galleryShared: boolean; };
+    relayVersion?: number;
     snapshotVersion?: number;
-    nextFullProbe?: number;
-    unshared?: boolean;
+    nextVersionProbe?: number;
+    unshared?: string[];
+    gallery?: { url: string; file?: Blob; retryAt: number; failures: number; };
+    upload?: Promise<Response>;
     attempted: boolean;
     lastSnapshot: number;
     timer?: ReturnType<typeof setTimeout>;
@@ -64,6 +64,7 @@ const configKey = (id: string) => "localAvatarDecorations:relay:v1:" + id;
 const addressKey = (id: string) => "localAvatarDecorations:relayAddress:v1:" + id;
 const POLL_MS = 12_000;
 const REQUEST_MS = 8_000;
+const GALLERY_RETRY_MS = 2 * POLL_MS;
 const pendingRestart = new Set<string>();
 
 function setStatus(next: SyncStatus) {
@@ -226,9 +227,9 @@ export function parseFullSnapshot(value: unknown, self: string): PublishedFullLo
     });
 }
 
-async function fetchFile(s: Session, item: PublishedFullLook, slot: LookSlot, signal: AbortSignal, version: 1 | 2 | 3) {
+async function fetchFile(s: Session, item: PublishedFullLook, slot: LookSlot, signal: AbortSignal, version: number) {
     const suffix = item.userId + "/" + item.revision;
-    const path = version > 1 ? "/v" + version + "/art/" + suffix + "/" + slot : "/v1/art/" + suffix;
+    const path = version > 1 ? "/v" + Math.min(version, 3) + "/art/" + suffix + "/" + slot : "/v1/art/" + suffix;
     const response = await request(s.config, path, "GET", { signal });
     if (!response.ok) return;
     const file = await limitedBody(response, MAX_IMAGE_BYTES);
@@ -252,35 +253,24 @@ function refreshPeerSources(s: Session) {
 }
 
 async function receive(s: Session) {
-    if (s.extended !== false || Date.now() >= (s.nextExtendedProbe ?? 0)) {
-        const response = await request(s.config, "/v3/looks", "GET", { signal: s.cancel.signal });
-        if (response.status !== 404) {
-            if (response.ok) {
-                if (s.extended === false || s.full === false) { s.published = undefined; s.dirty = true; }
-                s.extended = s.full = true;
+    const probe = Date.now() >= (s.nextVersionProbe ?? 0);
+    const latest = probe ? RELAY_LOOK_VERSION : s.relayVersion ?? RELAY_LOOK_VERSION;
+    for (let version = latest; version >= 1; version--) {
+        const response = await request(s.config, "/v" + version + "/looks", "GET", { signal: s.cancel.signal });
+        if (response.status === 404 && version > 1) continue;
+        if (response.ok) {
+            if (s.relayVersion !== undefined && s.relayVersion !== version) {
+                s.published = undefined;
+                s.dirty = true;
             }
-            return receiveResponse(s, response, 3);
+            s.relayVersion = version;
+            if (probe) s.nextVersionProbe = Date.now() + RELAY_LEASE_MS;
         }
-        s.extended = false;
-        s.nextExtendedProbe = Date.now() + RELAY_LEASE_MS;
+        return receiveResponse(s, response, version);
     }
-    let response: Response;
-    if (s.full !== false || Date.now() >= (s.nextFullProbe ?? 0)) {
-        response = await request(s.config, "/v2/looks", "GET", { signal: s.cancel.signal });
-        if (response.status === 404) { s.full = false; s.nextFullProbe = Date.now() + RELAY_LEASE_MS; }
-        else {
-            if (response.ok) {
-                if (s.full === false) { s.published = undefined; s.dirty = true; }
-                s.full = true;
-            }
-            return receiveResponse(s, response, 2);
-        }
-    }
-    response = await request(s.config, "/v1/looks", "GET", { signal: s.cancel.signal });
-    return receiveResponse(s, response, 1);
 }
 
-async function receiveResponse(s: Session, response: Response, version: 1 | 2 | 3) {
+async function receiveResponse(s: Session, response: Response, version: number) {
     if (response.status === 401 || response.status === 428) {
         s.lastSnapshot = 0;
         throw new Error("Relay key rejected.");
@@ -306,8 +296,10 @@ async function receiveResponse(s: Session, response: Response, version: 1 | 2 | 
         let cached = s.peerCache.get(userId);
         if (cached?.complete) continue;
         if (!cached) {
-            const { decoration, colors, gradient, backgroundShade, equipped, nameStyle } = look;
-            cached = { revision, complete: false, look: { revision, colors, gradient, backgroundShade, equipped, nameStyle,
+            const {
+                decoration, colors, gradient, backgroundShade, bannerHidden, splitProfileGradients, fullProfileGradient, equipped, nameStyle
+            } = look;
+            cached = { revision, complete: false, look: { revision, colors, gradient, backgroundShade, bannerHidden, splitProfileGradients, fullProfileGradient, equipped, nameStyle,
                 decoration: decoration && decoration.kind !== "file" ? cdnSources(decoration) : undefined } };
             s.peerCache.set(userId, cached);
         }
@@ -363,86 +355,145 @@ async function galleryFile(url: string, signal: AbortSignal) {
     let file: Blob;
     if (bridge?.fetchGalleryImage) {
         const buffer = await bridge.fetchGalleryImage(url);
-        file = new Blob([buffer], { type: url.endsWith(".webp") ? "image/webp" : "" });
+        file = new Blob([buffer], { type: /\.webp$/i.test(url) ? "image/webp" : "" });
     } else {
-        const response = await fetch(url, { signal, redirect: "error", credentials: "omit", referrerPolicy: "no-referrer" });
+        const response = await fetch(url, {
+            signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_MS)]),
+            redirect: "error", credentials: "omit", referrerPolicy: "no-referrer"
+        });
         if (!response.ok) throw new Error("Gallery image unavailable.");
         file = await limitedBody(response, MAX_IMAGE_BYTES);
     }
     return validatedImage(await readProfileImage(file));
 }
 
+async function sharedGalleryFile(s: Session, url: string) {
+    const gallery = s.gallery ??= { url, retryAt: 0, failures: 0 };
+    if (gallery.file || Date.now() < gallery.retryAt) return gallery.file;
+    try {
+        gallery.file = await galleryFile(url, s.cancel.signal);
+    } catch {
+        s.cancel.signal.throwIfAborted();
+        gallery.retryAt = Date.now() + Math.min(RELAY_LEASE_MS * 8, GALLERY_RETRY_MS * 2 ** Math.min(gallery.failures++, 5));
+    }
+    return gallery.file;
+}
+
+async function shareImage(file: Blob | undefined, label: string, skipped: string[]) {
+    if (!file) return;
+    try { return await validatedImage(file); }
+    catch { skipped.push(label); }
+}
+
+function shareWearables(items: FullLook["equipped"], skipped: string[]) {
+    const equipped: NonNullable<FullLook["equipped"]> = {};
+    for (const type of [1, 2, 3] as const) {
+        if (!items?.[type]) continue;
+        const item = parseFullLook({ equipped: { [type]: items[type] } })?.equipped?.[type];
+        if (item) equipped[type] = item;
+        else skipped.push(wearableLabels[type].toLowerCase());
+    }
+    if (Object.keys(equipped).length) return equipped;
+}
+
+let applyDepth = 0;
+export async function publishAfterApply<T>(work: () => Promise<T>): Promise<T> {
+    applyDepth++;
+    try {
+        return await work();
+    } finally {
+        if (--applyDepth === 0 && session?.config.share) schedule(session, 0);
+    }
+}
+
 async function publish(s: Session) {
-    if (!s.config.share) return;
+    if (!s.config.share || applyDepth) return;
     const local = localSnapshot();
     const [activeDecoration, appearance, equipped, nameStyle] = local;
     const selection = activeDecoration?.selection;
-    const hasExtra = !!(appearance?.avatar || appearance?.banner || appearance?.background || appearance?.colors || nameStyle || Object.keys(equipped ?? {}).length);
-    if (!selection && !hasExtra || s.full === false && (!selection || selection.kind === "gallery")) {
+    const variants = !!(appearance?.bannerHidden || appearance?.splitProfileGradients);
+    const extended = !!(appearance?.background || appearance?.gradient);
+    const hasExtra = !!(appearance?.avatar || appearance?.banner || appearance?.colors || extended || variants || nameStyle || Object.keys(equipped ?? {}).length);
+    if (selection?.kind !== "gallery" || s.gallery?.url !== selection.url) s.gallery = undefined;
+    if (!selection && !hasExtra || s.relayVersion === 1 && (!selection || selection.kind === "gallery")) {
         if (s.attempted) {
             if (!await withdraw(s.config, s.cancel.signal)) throw new Error("Couldn't clear the shared look.");
             s.published = undefined;
             s.attempted = false;
         }
+        s.unshared = undefined;
         return;
     }
-    if (s.published?.local.every((value, index) => value === local[index])) {
+    const sameLook = s.published?.local.every((value, index) => value === local[index]);
+    const galleryRecovered = sameLook && selection?.kind === "gallery" && !s.published?.galleryShared &&
+        await sharedGalleryFile(s, selection.url);
+    if (sameLook && !galleryRecovered && s.published) {
         const response = await request(s.config, "/v1/me/" + s.published.revision, "POST", { signal: s.cancel.signal });
         if (response.ok) return;
         if (response.status !== 404) throw new Error("Couldn't refresh the shared look.");
         s.published = undefined;
     }
 
+    const skipped: string[] = [];
     const files: Partial<Record<LookSlot, Blob>> = {};
     let decoration: PublishedLook["look"] | undefined;
     if (selection && activeDecoration) {
-        if (selection.kind === "local") files.decoration = await validatedImage(selection.image);
+        if (selection.kind === "local") files.decoration = await shareImage(selection.image, "avatar decoration", skipped);
         else if (selection.kind === "gallery") {
-            try { files.decoration = await galleryFile(selection.url, s.cancel.signal); }
-            catch {
-                if (!hasExtra) throw new Error("Couldn't download the gallery decoration for sharing.");
-                s.unshared = true;
-            }
-        } else decoration = selectionAsset(selection, activeDecoration.sources);
+            files.decoration = await sharedGalleryFile(s, selection.url);
+            if (!files.decoration) skipped.push("gallery decoration");
+        } else {
+            decoration = selectionAsset(selection, activeDecoration.sources);
+            if (!decoration) skipped.push("avatar decoration");
+        }
         if (files.decoration) decoration = { kind: "file" };
     }
     if (!active(s)) return;
-    s.attempted = true;
-    const send = (path: string, body: Blob | string, type: string) =>
-        request(s.config, path, "POST", { signal: s.cancel.signal, body, type });
+    const send = async (path: string, body: Blob | string, type: string) => {
+        s.cancel.signal.throwIfAborted();
+        s.attempted = true;
+        const upload = s.upload = request(s.config, path, "POST", { signal: s.cancel.signal, body, type });
+        try { return await upload; }
+        finally { if (s.upload === upload) s.upload = undefined; }
+    };
     let response: Response | undefined;
-    if (s.full !== false && (hasExtra || selection?.kind === "gallery")) {
-        if (appearance?.avatar) files.avatar = await validatedImage(appearance.avatar);
-        if (appearance?.banner) files.banner = await validatedImage(appearance.banner);
-        const base = { decoration, avatar: files.avatar ? true : undefined, banner: files.banner ? true : undefined,
-            colors: appearance?.colors, equipped, nameStyle };
-        if (s.extended !== false && (appearance?.background || appearance?.gradient)) {
-            if (appearance.background) files.background = await validatedImage(appearance.background);
-            const look = parseFullLook({ ...base, gradient: appearance.gradient, background: files.background ? true : undefined,
-                backgroundShade: appearance.backgroundShade });
+    if (s.relayVersion !== 1 && (hasExtra || selection?.kind === "gallery")) {
+        const avatar = await shareImage(appearance?.avatar, "avatar picture", skipped);
+        const banner = await shareImage(appearance?.banner, "banner", skipped);
+        const background = s.relayVersion === 2 ? undefined : await shareImage(appearance?.background, "profile background", skipped);
+        if (avatar) files.avatar = avatar;
+        if (banner) files.banner = banner;
+        const base = { decoration, avatar: avatar ? true : undefined, banner: banner ? true : undefined,
+            colors: appearance?.colors, equipped: shareWearables(equipped, skipped), nameStyle };
+        const target = variants ? RELAY_LOOK_VERSION : extended ? 3 : 2;
+        for (let version = Math.min(target, s.relayVersion ?? RELAY_LOOK_VERSION); version >= 2; version--) {
+            if (version >= 3 && background) files.background = background;
+            else delete files.background;
+            const input = {
+                ...base,
+                ...(version >= 3 ? { gradient: appearance?.gradient, background: files.background ? true : undefined,
+                    backgroundShade: files.background ? appearance?.backgroundShade : undefined } : {}),
+                ...(version >= 4 ? { bannerHidden: appearance?.bannerHidden, splitProfileGradients: appearance?.splitProfileGradients,
+                    fullProfileGradient: appearance?.fullProfileGradient } : {})
+            };
+            const hasBase = decoration || base.avatar || base.banner || base.colors || base.nameStyle || base.equipped;
+            if (!(hasBase || version >= 3 && (files.background || appearance?.gradient) || version >= 4 && variants)) continue;
+            const look = parseFullLook(input);
             if (!look) throw new Error("Invalid shared profile surface.");
             if (!active(s)) return;
-            response = await send("/v3/me", packLook(look, files), "application/octet-stream");
-            if (response.status === 404) {
-                s.extended = false;
-                s.nextExtendedProbe = Date.now() + RELAY_LEASE_MS;
-                response = undefined;
-                delete files.background;
-            } else if (response.ok) s.extended = s.full = true;
-        }
-        if (!response && (decoration || base.avatar || base.banner || base.colors || nameStyle || Object.keys(equipped ?? {}).length)) {
-            const look = parseFullLook(base);
-            if (!look) throw new Error("Invalid shared look.");
-            if (!active(s)) return;
-            response = await send("/v2/me", packLook(look, files), "application/octet-stream");
-            if (response.status === 404) { s.full = false; s.nextFullProbe = Date.now() + RELAY_LEASE_MS; response = undefined; }
-            else if (response.ok) s.full = true;
+            response = await send("/v" + version + "/me", packLook(look, files), "application/octet-stream");
+            if (response.status !== 404) break;
+            s.relayVersion = version - 1;
+            s.nextVersionProbe = Date.now() + RELAY_LEASE_MS;
+            response = undefined;
         }
     }
     if (!response) {
         if (selection?.kind === "gallery" || !decoration) {
-            await withdraw(s.config, s.cancel.signal);
+            if (s.attempted && !await withdraw(s.config, s.cancel.signal)) throw new Error("Couldn't clear the shared look.");
             s.attempted = false;
+            s.published = undefined;
+            s.unshared = skipped;
             return;
         }
         response = files.decoration ? await send("/v1/me", files.decoration, "application/octet-stream")
@@ -451,13 +502,13 @@ async function publish(s: Session) {
     if (!response.ok) throw new Error("Relay rejected the look.");
     const { revision } = JSON.parse(await (await limitedBody(response, 2048)).text());
     if (typeof revision !== "string" || !relayRevision.test(revision)) throw new Error("Invalid relay revision.");
-    s.published = { local, revision };
+    s.published = { local, revision, galleryShared: selection?.kind === "gallery" && !!files.decoration };
+    s.unshared = skipped;
 }
 
 async function cycle(s: Session) {
     let detail: string | undefined;
     try {
-        if (!s.published?.local.every((value, index) => value === localSnapshot()[index])) s.unshared = false;
         await publish(s);
     } catch {
         if (active(s)) {
@@ -487,10 +538,13 @@ async function cycle(s: Session) {
     if (active(s)) {
 
         setStatus({ origin: s.config.origin, share: s.config.share, peers: s.peerCache.size,
-            detail: detail ?? (s.full === false ? "Update the relay to share your whole look." :
-                s.extended === false && s.config.share && (getAppearance()?.saved.gradient || getAppearance()?.saved.background)
-                    ? "Update the relay to share custom backgrounds and full gradients." :
-                s.unshared ? "Gallery art couldn’t be downloaded. The rest of your look is shared." : undefined) });
+            detail: detail ?? (s.relayVersion === 1 ? "Update the relay to share your whole look." :
+                s.config.share && s.relayVersion !== undefined &&
+                    (s.relayVersion < 4 && (getAppearance()?.saved.bannerHidden || getAppearance()?.saved.splitProfileGradients) ||
+                        s.relayVersion < 3 && (getAppearance()?.saved.gradient || getAppearance()?.saved.background))
+                    ? "Update the relay to share the latest profile appearance settings." :
+                s.unshared?.length ? "Not shared: " + s.unshared.join(", ") + "." +
+                    (s.unshared.includes("gallery decoration") ? " Gallery artwork will retry automatically." : "") : undefined) });
     }
 }
 
@@ -686,7 +740,7 @@ export async function claimRelayVerification(pair: RelayPairing, signal: AbortSi
     if (!response.ok) throw new Error("The relay couldn't finish verification.");
     const { key } = JSON.parse(await (await limitedBody(response, 2048)).text());
     if (typeof key !== "string" || relayKey.exec(key)?.[1] !== pair.id) throw new Error("The verified Discord account doesn't match Vesktop.");
-    return finishConnection(pair.id, { origin: pair.origin, key, share: true, auth: "discord", signingKey: pair.signingKey }, signal);
+    return finishConnection(pair.id, { origin: pair.origin, key, share: false, auth: "discord", signingKey: pair.signingKey }, signal);
 }
 
 export async function changeRelaySharing(share: boolean) {
@@ -701,6 +755,8 @@ export async function changeRelaySharing(share: boolean) {
         return;
     }
     clearRelaySession();
+    // A native upload may still be on the wire after the renderer aborts.
+    await s.upload?.catch(() => {});
     let cleared = false;
     try { cleared = await withdraw(s.config); } catch { }
     if (currentUserId() !== s.userId || !isEnabled()) return;
@@ -716,6 +772,7 @@ export async function disconnectRelay() {
     pendingRestart.delete(id);
     if (currentUserId() === id) clearRelaySession();
     if (!s) return;
+    await s.upload?.catch(() => {});
     if (s.config.auth === "discord") {
         try {
             if ((await request(s.config, "/v1/auth/logout", "POST")).ok) return;
@@ -725,5 +782,5 @@ export async function disconnectRelay() {
     try {
         if (await withdraw(s.config)) return;
     } catch { }
-    return "Disconnected. Your last shared decoration will expire within a minute.";
+    return "Disconnected. Your last shared look will expire within a minute.";
 }

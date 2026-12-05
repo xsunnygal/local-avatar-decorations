@@ -11,21 +11,27 @@ import { findComponentByCodeLazy } from "@webpack";
 import { AccessibilityStore, IconUtils, React, Select, UserStore } from "@webpack/common";
 import type { ComponentProps, ComponentType, ReactNode } from "react";
 
-import { setAppearance, useAppearance } from "./appearance";
+import { clearedAppearance, getAppearance, getNativeAvatar, loadProfileImageSources, readProfileImage, useAppearance } from "./appearance";
+import type { Appearance, ProfileImageSlot } from "./appearance";
 import { ProfileAppearanceEditor } from "./profileEditor";
 import { avatarEntry, avatarEntryKey, AVATAR_DECORATION, GALLERY_PAGE, getDiscordImageSources, nativeEntry, parseDiscordReference, parseGalleryDecoration, profileFrameArtwork, PROFILE_FRAME, referenceKey, referenceLabel } from "./assets";
 import type { CosmeticType, ImageSources, Selection, WardrobeEntry } from "./assets";
 import { getDecorImageSources, loadDecorCatalog, parseDecorArtwork } from "./decor";
 import type { DecorCollection } from "./decor";
 import { setFavorite, useFavorites } from "./favorites";
-import { useHistory } from "./history";
+import { recordRecent, useHistory } from "./history";
 import { EmptyStarGlyph, FilledStarGlyph, TrashGlyph } from "./icons";
-import { defaultNameStyle, effects, fonts, hexColor, nameStylePalette, setLocalNameStyle, useLocalNameStyle, withNameStyleChoice } from "./nameStyles";
+import { deleteLookPreset, listLookPresets, prepareLookPreset, saveLookPreset } from "./lookPresets";
+import type { LookPreset } from "./lookPresets";
+import { SavedLooks } from "./savedLooks";
+import { defaultNameStyle, effects, fonts, getOwnStyle, hexColor, nameStylePalette, useLocalNameStyle, withNameStyleChoice } from "./nameStyles";
 import type { LocalNameStyle, NameStyleField } from "./nameStyles";
 import { buildPickerGroups, pickerLabels, pickerTypes } from "./picker";
-import { useSyncStatus } from "./relayClient";
-import { renderSources, setSelection, useActive } from "./state";
-import { applyLocalLook, setLocalWearable, useEquipped } from "./wearables";
+import { publishAfterApply, useSyncStatus } from "./relayClient";
+import { getActive, renderSources, setSelection, useActive } from "./state";
+import { getOwnItems, saveLocalLook, setLocalWearable, useEquipped } from "./wearables";
+import { hasWardrobeDraft, mergeWardrobeDraft } from "./wardrobeDraft";
+import type { PendingChoice, WardrobeDraft } from "./wardrobeDraft";
 import type { Equipped, LocalLook } from "./wearables";
 
 const icons = { 0: "✧", 1: "✦", 2: "═", 3: "▣" };
@@ -48,10 +54,6 @@ export function isEntryWorn(entry: WardrobeEntry, active: ReturnType<typeof useA
     return active.references.some(ref => keys.has(referenceKey(ref)));
 }
 
-interface UndoLook extends LocalLook {
-    userId: string;
-}
-
 const NativeStyledName = findComponentByCodeLazy<{
     userName: string;
     displayNameStyles: LocalNameStyle;
@@ -72,19 +74,16 @@ const nameStyleChoices = [
     { field: "effectId", label: "Effect", options: effects.map(([value, label]) => ({ value, label })) }
 ] as const;
 
-function NameStyleEditor({ userId, name, saved, disabled, update }: {
+function NameStyleEditor({ userId, name, value, disabled, update }: {
     userId?: string;
     name: string;
-    saved?: LocalNameStyle;
+    value?: LocalNameStyle;
     disabled: boolean;
     update(style?: LocalNameStyle): void;
 }) {
-    const [draft, setDraft] = React.useState(saved ?? defaultNameStyle);
+    const draft = value ?? defaultNameStyle;
     const [hovered, setHovered] = React.useState<{ field: NameStyleField; id: number; }>();
-    React.useEffect(() => {
-        setDraft(saved ?? defaultNameStyle);
-        setHovered(undefined);
-    }, [userId, saved]);
+    React.useEffect(() => setHovered(undefined), [userId]);
     const customColors = draft.colors.length > 0;
     const canEdit = !!userId && !disabled;
     const preview = hovered && canEdit ? withNameStyleChoice(draft, hovered.field, hovered.id) : draft;
@@ -103,7 +102,7 @@ function NameStyleEditor({ userId, name, saved, disabled, update }: {
                     isSelected={id => id === draft[field]} serialize={String} optionClassName="vc-lad-name-option-row"
                     select={(id: number) => {
                         clearHover(field);
-                        setDraft(current => withNameStyleChoice(current, field, id));
+                        update(withNameStyleChoice(draft, field, id));
                     }}
                     onClose={() => clearHover(field)}
                     renderOptionValue={() => options.find(option => option.value === draft[field])?.label}
@@ -117,7 +116,7 @@ function NameStyleEditor({ userId, name, saved, disabled, update }: {
         {draft.effectId === 1 && <label className="vc-lad-row">
             <input type="checkbox" disabled={!canEdit} checked={customColors} onChange={event => {
                 const checked = event.currentTarget.checked;
-                setDraft(current => ({ ...current, colors: checked ? nameStylePalette(current.effectId, []) : [] }));
+                update({ ...draft, colors: checked ? nameStylePalette(draft.effectId, []) : [] });
             }} /> Use custom color
         </label>}
         {customColors && <div className="vc-lad-actions">
@@ -125,7 +124,7 @@ function NameStyleEditor({ userId, name, saved, disabled, update }: {
                 <span>{draft.colors.length === 1 ? "Color" : "Color " + (index + 1)}</span>
                 <input type="color" disabled={!canEdit} value={hexColor(color)} onChange={event => {
                     const value = Number.parseInt(event.currentTarget.value.slice(1), 16);
-                    setDraft(current => ({ ...current, colors: current.colors.map((old, i) => i === index ? value : old) }));
+                    update({ ...draft, colors: draft.colors.map((old, i) => i === index ? value : old) });
                 }} />
             </label>)}
         </div>}
@@ -133,8 +132,9 @@ function NameStyleEditor({ userId, name, saved, disabled, update }: {
             Discord’s Display Name Styles accessibility setting is off. Turn it on to see the style.
         </p>}
         <div className="vc-lad-actions">
-            <Button type="button" disabled={!canEdit} onClick={() => update(draft)}>Apply</Button>
-            <Button type="button" variant="secondary" disabled={!canEdit || !saved} onClick={() => update()}>Reset style</Button>
+            <Button type="button" variant="secondary" disabled={!canEdit} onClick={() => update(value ? undefined : defaultNameStyle)}>
+                {value ? "Reset style" : "Use default style"}
+            </Button>
         </div>
     </div>;
 }
@@ -220,11 +220,6 @@ function TileArt({ entry, thumbnail }: { entry: WardrobeEntry; thumbnail?: strin
         placeholder={entry.type === PROFILE_FRAME ? <FrameArt entry={entry} /> : undefined} />;
 }
 
-interface PendingChoice {
-    type: CosmeticType;
-    item?: WardrobeEntry;
-    sources?: ImageSources;
-}
 
 function AvatarSample({ avatar, art, poster, status }: { avatar?: string; art?: string; poster?: string; status?: boolean; }) {
     return <div className="vc-lad-avatar-sample">
@@ -329,12 +324,14 @@ export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boole
     const favorites = useFavorites();
     const history = useHistory(userId);
     const syncing = useSyncStatus().share;
-    const [undo, setUndo] = React.useState<UndoLook>();
+    const [undo, setUndo] = React.useState<WardrobeDraft>();
     const [mode, setMode] = React.useState<"avatar" | "appearance" | "name">("avatar");
-    const [draft, setDraft] = React.useState<PendingChoice>();
+    const [draft, setDraft] = React.useState<WardrobeDraft>({});
+    const [previewType, setPreviewType] = React.useState<CosmeticType>(AVATAR_DECORATION);
     const [search, setSearch] = React.useState("");
     const [importOpen, setImportOpen] = React.useState(false);
     const [busy, setBusy] = React.useState(false);
+    const [presets, setPresets] = React.useState<LookPreset[]>([]);
     const [status, setStatus] = React.useState("");
     const [error, setError] = React.useState("");
     const [collections, setCollections] = React.useState<DecorCollection[]>();
@@ -342,8 +339,8 @@ export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boole
     const [catalogRetry, setCatalogRetry] = React.useState(0);
     const [nativeTiles, setNativeTiles] = React.useState(() => !!DecorationGridItem);
 
-    const hasOverrides = !!active || !!nameStyle || !!Object.keys(equipped ?? {}).length || !!(appearance?.saved.avatar || appearance?.saved.banner || appearance?.saved.background || appearance?.saved.colors);
-    const canUndo = !!undo && undo.userId === userId && !hasOverrides;
+    const hasOverrides = !!active || !!nameStyle || !!Object.keys(equipped ?? {}).length || !!(appearance?.saved.avatar || appearance?.saved.banner || appearance?.saved.background || appearance?.saved.colors || appearance?.saved.bannerHidden || appearance?.saved.splitProfileGradients);
+    const dirty = hasWardrobeDraft(draft);
     const disabled = busy || !userId;
     const avatar = user ? IconUtils.getUserAvatarURL(user, false, 256) : undefined;
     const avatarDecoration = user?.avatarDecorationData;
@@ -354,19 +351,31 @@ export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boole
         const item = equipped?.[type];
         return item ? [nativeEntry(item)] : [];
     }), [active, equipped]);
-    const groups = React.useMemo(() => buildPickerGroups(favorites, history, wearing, collections ?? [], search),
-        [favorites, history, wearing, collections, search]);
-    const choice: PendingChoice = draft ?? { type: AVATAR_DECORATION, item: wearing.find(item => item.type === AVATAR_DECORATION) };
+    const groups = React.useMemo(() => buildPickerGroups(favorites, history,
+        [...Object.values(draft.picks ?? {}).flatMap(({ item }) => item ? [item] : []), ...wearing], collections ?? [], search),
+    [favorites, history, wearing, draft.picks, collections, search]);
+    const choice: PendingChoice = draft.picks?.[previewType] ?? { type: previewType, item: wearing.find(item => item.type === previewType) };
+    const displayedNameStyle = Object.hasOwn(draft, "nameStyle") ? draft.nameStyle : nameStyle;
     const favoriteKeys = new Set(favorites.map(entry => entry.key));
 
     React.useEffect(() => {
-        setDraft(undefined);
+        setDraft({});
+        setUndo(undefined);
         setError("");
         setStatus("");
+        setPreviewType(AVATAR_DECORATION);
     }, [userId]);
+
     React.useEffect(() => {
-        setUndo(previous => hasOverrides || previous?.userId !== userId ? undefined : previous);
-    }, [hasOverrides, userId]);
+        let cancelled = false;
+        setPresets([]);
+        if (userId) void listLookPresets(userId).then(entries => {
+            if (!cancelled) setPresets(entries);
+        }, () => {
+            if (!cancelled) setError("Couldn't open your saved looks.");
+        });
+        return () => { cancelled = true; };
+    }, [userId]);
 
     React.useEffect(() => {
         if (nativeTiles || mode !== "avatar") return;
@@ -389,7 +398,7 @@ export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boole
     }, [mode, collections, catalogRetry]);
 
     async function run(work: () => Promise<boolean>, message: string, onSuccess?: () => void) {
-        if (!userId || busy) return;
+        if (!userId || busy) return false;
         setBusy(true);
         setError("");
         setStatus("");
@@ -397,37 +406,119 @@ export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boole
             if (await work()) {
                 setStatus(message);
                 onSuccess?.();
+                return true;
             }
         } catch (error) {
             setError(errorMessage(error));
         } finally {
             setBusy(false);
         }
+        return false;
+    }
+
+    const currentLook = (): LocalLook => ({
+        avatar: getActive()?.selection, equipped: getOwnItems() ?? {}, nameStyle: getOwnStyle(), appearance: getAppearance()?.saved
+    });
+
+    function savePreset(name: string) {
+        return run(async () => {
+            if (!userId) return false;
+            const result = await saveLookPreset(userId, name, mergeWardrobeDraft(currentLook(), draft));
+            if (UserStore.getCurrentUser()?.id !== userId) return false;
+            setPresets(result);
+            return true;
+        }, "Look saved.");
+    }
+
+    function loadPreset(entry: LookPreset) {
+        let skipped: string[] = [];
+        return run(async () => {
+            const result = await prepareLookPreset(entry.look);
+            if (UserStore.getCurrentUser()?.id !== userId) return false;
+            skipped = result.skipped;
+            setUndo(draft);
+            setDraft(result.draft);
+            setPreviewType(AVATAR_DECORATION);
+            return true;
+        }, "Look loaded into the draft.", () => {
+            if (skipped.length) setError("Some saved items couldn’t load (" + skipped.join(", ") + "). Those items will stay unchanged.");
+        });
+    }
+
+    function removePreset(entry: LookPreset) {
+        void run(async () => {
+            if (!userId) return false;
+            const result = await deleteLookPreset(userId, entry.id);
+            if (UserStore.getCurrentUser()?.id !== userId) return false;
+            setPresets(result);
+            return true;
+        }, "Saved look deleted.");
     }
 
     function resetAll() {
-        if (!userId || !hasOverrides) return;
-        const previous = { userId, avatar: active?.selection, equipped: { ...equipped }, nameStyle, appearance: appearance?.saved };
-        void run(() => applyLocalLook(userId), "All local cosmetics cleared.", () => {
-            setDraft(undefined);
-            setUndo(previous);
-        });
+        if (!userId || !hasOverrides && !dirty) return;
+        setUndo(draft);
+        const picks: WardrobeDraft["picks"] = {};
+        for (const type of pickerTypes) picks[type] = { type };
+        setDraft({ picks, nameStyle: undefined, appearance: clearedAppearance });
     }
 
     function undoReset() {
-        if (!userId || !undo || !canUndo) return;
-        void run(() => applyLocalLook(userId, undo), "Previous look restored.", () => setUndo(undefined));
+        if (!undo) return;
+        setDraft(undo);
+        setUndo(undefined);
     }
 
     function apply() {
-        if (!userId || !draft) return;
-        const { item, type } = draft;
-        void run(() => item ? wearEntry(userId, item)
-            : type === AVATAR_DECORATION ? setSelection(userId) : setLocalWearable(userId, type),
-        item ? "Now wearing " + item.label + "." : "Local override cleared.", () => {
-            setDraft(undefined);
-            onClose?.();
+        if (!userId || !dirty) return;
+        let skipped: string[] = [];
+        void run(() => publishAfterApply(async () => {
+            const cosmetics = Object.values(draft.picks ?? {}).filter(choice => choice.type !== AVATAR_DECORATION);
+            const result = await saveLocalLook(userId, () => {
+                const merged = mergeWardrobeDraft(currentLook(), draft);
+                const changes: Partial<LocalLook> = {};
+                if (draft.picks?.[AVATAR_DECORATION]) changes.avatar = merged.avatar;
+                if (cosmetics.length) changes.equipped = merged.equipped;
+                if (Object.hasOwn(draft, "nameStyle")) changes.nameStyle = merged.nameStyle;
+                if (draft.appearance) changes.appearance = draft.appearance;
+                return changes;
+            }, true);
+            skipped = result.skipped;
+            if (!result.saved) return false;
+            for (const { item } of cosmetics) if (item) void recordRecent(userId, item);
+            return true;
+        }), "Look updated.", () => {
+            setDraft({});
+            setUndo(undefined);
+            if (skipped.length) setError("Couldn’t apply " + skipped.join(", ") + ". Those items stayed unchanged.");
+            else onClose?.();
         });
+    }
+
+    function stageAppearance(change: Appearance) {
+        setUndo(undefined);
+        setDraft(current => {
+            const images = { ...current.images };
+            for (const slot of ["avatar", "banner", "background"] as const) {
+                if (Object.hasOwn(change, slot) && !change[slot]) delete images[slot];
+            }
+            return { ...current, images, appearance: { ...current.appearance, ...change } };
+        });
+    }
+
+    function importProfileImage(slot: ProfileImageSlot, file: File) {
+        void run(async () => {
+            const image = await readProfileImage(file);
+            const sources = await loadProfileImageSources(image);
+            if (!sources || UserStore.getCurrentUser()?.id !== userId) return false;
+            setUndo(undefined);
+            setDraft(current => ({
+                ...current,
+                appearance: { ...current.appearance, [slot]: image },
+                images: { ...current.images, [slot]: sources }
+            }));
+            return true;
+        }, "");
     }
 
     function previewImport(selection?: Selection) {
@@ -450,13 +541,15 @@ export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boole
             const label = selection.kind === "local" ? selection.filename
                 : selection.kind === "discord" ? selection.label ?? referenceLabel(selection.references[0]) : selection.label;
             const item = avatarEntry(selection, label, sources.staticUrl.length < 128_000 ? sources.staticUrl : undefined);
-            setDraft({ type: AVATAR_DECORATION, item, sources });
+            select(AVATAR_DECORATION, item, sources);
             return true;
         }, "Preview ready. Select Apply to wear it.");
     }
 
-    function select(type: CosmeticType, item?: WardrobeEntry) {
-        setDraft({ type, item });
+    function select(type: CosmeticType, item?: WardrobeEntry, sources?: ImageSources) {
+        setPreviewType(type);
+        setUndo(undefined);
+        setDraft(current => ({ ...current, picks: { ...current.picks, [type]: { type, item, sources } } }));
         setError("");
         setStatus("");
     }
@@ -470,7 +563,10 @@ export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boole
                     <button className="vc-lad-tab" key={id} type="button" disabled={busy} aria-pressed={mode === id}
                         onClick={() => { setMode(id); setStatus(""); setError(""); }}>{label}</button>)}
             </nav>
-            <p className="vc-lad-secondary-text">{syncing ? "Look sharing on" : "Look sharing off"}</p>
+            <div className="vc-lad-wardrobe-tools">
+                <p className="vc-lad-secondary-text">{syncing ? "Look sharing on" : "Look sharing off"}</p>
+                <SavedLooks key={userId} entries={presets} disabled={disabled} save={savePreset} load={loadPreset} remove={removePreset} />
+            </div>
         </div>
         {mode === "avatar" ? <>
             <div className="vc-lad-picker">
@@ -487,7 +583,7 @@ export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boole
                                 {type === AVATAR_DECORATION && importOpen && <AvatarImport disabled={disabled} onImport={previewImport} />}
                                 <div className="vc-lad-picker-grid">
                                     {type !== undefined && <Tile {...tile} label={"None · " + group.title}
-                                        selected={draft?.type === type ? !draft.item : !wearing.some(item => item.type === type)}
+                                        selected={draft.picks?.[type] ? !draft.picks[type]?.item : !wearing.some(item => item.type === type)}
                                         onSelect={() => select(type)}>
                                         <NoEntrySignIcon /><span>None</span>
                                     </Tile>}
@@ -499,7 +595,7 @@ export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boole
                                         const thumbnail = item.thumbnail ?? (item.type === AVATAR_DECORATION && isEntryWorn(item, active, equipped)
                                             ? active?.sources.staticUrl : entrySources(item)?.staticUrl);
                                         return <Tile {...tile} key={item.key} label={item.label}
-                                            selected={draft?.type === item.type ? draft.item?.key === item.key : isEntryWorn(item, active, equipped)}
+                                            selected={draft.picks?.[item.type] ? draft.picks[item.type]?.item?.key === item.key : isEntryWorn(item, active, equipped)}
                                             onSelect={() => select(item.type, item)}>
                                             <div className={"vc-lad-tile-art vc-lad-tile-art-" + item.type}>
                                                 <TileArt entry={item} thumbnail={thumbnail} />
@@ -529,27 +625,36 @@ export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boole
                         void run(() => setFavorite(userId, item, favorite), favorite ? "Added to favorites." : "Removed from favorites.");
                     }} />
             </div>
-        </> : mode === "appearance" ? <ProfileAppearanceEditor key={userId} disabled={disabled} avatar={avatar}
-            name={user?.globalName || user?.username || "Your profile"}
-            save={change => userId && void run(() => setAppearance(userId, change), "")}
-            report={error => setError(errorMessage(error))} />
-            : <NameStyleEditor userId={userId} name={user?.globalName || user?.username || "Display Name"} saved={nameStyle} disabled={busy}
-            update={style => userId && void run(() => setLocalNameStyle(userId, style), "")} />}
+        </> : mode === "name" ? <NameStyleEditor userId={userId} name={user?.globalName || user?.username || "Display Name"}
+            value={displayedNameStyle} disabled={busy}
+            update={style => {
+                setUndo(undefined);
+                setDraft(current => ({ ...current, nameStyle: style }));
+            }} /> : null}
+        <div hidden={mode !== "appearance"}>
+            <ProfileAppearanceEditor key={userId} disabled={disabled}
+                avatar={user ? getNativeAvatar(() => IconUtils.getUserAvatarURL(user, false, 256)) : undefined}
+                name={user?.globalName || user?.username || "Your profile"} changes={draft.appearance ?? {}} images={draft.images ?? {}}
+                update={stageAppearance} importImage={importProfileImage} />
+        </div>
         {error && <p className="vc-lad-error" role="alert">{error}</p>}
         {(busy || status) && <p className="vc-lad-muted" role="status">{busy ? "Updating wardrobe…" : status}</p>}
         <footer className="vc-lad-picker-footer">
             <div className="vc-lad-actions">
                 <Button variant="secondary" size="iconOnly" type="button" aria-label="Reset all" title="Reset all"
-                    disabled={disabled || !hasOverrides} onClick={resetAll}><TrashGlyph /></Button>
-                {canUndo && <Button variant="secondary" disabled={disabled} onClick={undoReset}>Undo</Button>}
+                    disabled={disabled || !hasOverrides && !dirty} onClick={resetAll}><TrashGlyph /></Button>
+                {undo && <Button variant="secondary" disabled={disabled} onClick={undoReset}>Undo</Button>}
             </div>
             <div className="vc-lad-actions">
-                {(onClose || (mode === "avatar" && draft)) && <Button variant="secondary" disabled={busy}
+                <Button variant="secondary" disabled={busy || !onClose && !dirty}
                     onClick={() => {
-                        if (onClose) onClose();
-                        else { setDraft(undefined); setStatus(""); setError(""); }
-                    }}>Cancel</Button>}
-                {mode === "avatar" && <Button disabled={disabled || !draft} onClick={apply}>Apply</Button>}
+                        setDraft({});
+                        setUndo(undefined);
+                        setStatus("");
+                        setError("");
+                        onClose?.();
+                    }}>Cancel</Button>
+                <Button disabled={disabled || !dirty} onClick={apply}>Apply</Button>
             </div>
         </footer>
     </section>;
