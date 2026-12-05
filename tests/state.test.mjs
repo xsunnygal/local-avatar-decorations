@@ -1,0 +1,574 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { test } from "node:test";
+
+registerHooks({
+    resolve(specifier, context, next) {
+        if (specifier === "node:dns/promises" && context.parentURL?.endsWith("/native.ts")) {
+            return next("data:text/javascript," + encodeURIComponent(`
+                export class Resolver {
+                    resolve4(host) { return globalThis.testDns(host, 4); }
+                    resolve6(host) { return globalThis.testDns(host, 6); }
+                }
+            `), context);
+        }
+        const replacements = {
+            "@main/settings": "data:text/javascript,export const NativeSettings = { get store() { return globalThis.testNativeSettings.store; } }",
+            "@api/DataStore": "data:text/javascript,export const { get, set, del, update } = globalThis.testDataStore",
+            "@webpack/common": "data:text/javascript,export const { React, UserStore } = globalThis.testWebpack",
+            "./assets": new URL("../src/userplugins/localAvatarDecorations/assets.ts", import.meta.url).href,
+            "./decor": new URL("../src/userplugins/localAvatarDecorations/decor.ts", import.meta.url).href,
+            "./state": new URL("../src/userplugins/localAvatarDecorations/state.ts", import.meta.url).href,
+            "./nativeHttp": "data:text/javascript,export const fetchPinnedHttp = (...args) => globalThis.testPinnedRelayFetch(...args)",
+            "./relayProof": new URL("../src/userplugins/localAvatarDecorations/relayProof.ts", import.meta.url).href,
+            "./relayProtocol": new URL("../src/userplugins/localAvatarDecorations/relayProtocol.ts", import.meta.url).href,
+            "./relayImages": new URL("../src/userplugins/localAvatarDecorations/relayImages.ts", import.meta.url).href,
+            "./history": new URL("../src/userplugins/localAvatarDecorations/history.ts", import.meta.url).href,
+            "./nameStyles": new URL("../src/userplugins/localAvatarDecorations/nameStyles.ts", import.meta.url).href
+        };
+        return next(replacements[specifier] ?? specifier, context);
+    }
+});
+
+const db = new Map();
+let userId;
+let blocked = false;
+let heldImage;
+globalThis.testDataStore = {
+    get: async key => db.get(key),
+    set: async (key, value) => { db.set(key, structuredClone(value)); },
+    del: async key => { db.delete(key); },
+    update: async (key, fn) => { db.set(key, structuredClone(fn(db.get(key)))); }
+};
+globalThis.testWebpack = {
+    React: { useSyncExternalStore: (_subscribe, get) => get(), useMemo: fn => fn() },
+    UserStore: { getCurrentUser: () => userId && { id: userId } }
+};
+globalThis.Image = class {
+    naturalWidth = 160;
+    set src(url) {
+        const run = () => url.startsWith("data:") || !blocked ? this.onload?.() : this.onerror?.();
+        if (heldImage) heldImage.push(run);
+        else queueMicrotask(run);
+    }
+    removeAttribute() {}
+};
+globalThis.FileReader = class {
+    readAsDataURL(blob) {
+        void blob.arrayBuffer().then(buffer => {
+            this.result = "data:" + blob.type + ";base64," + Buffer.from(buffer).toString("base64");
+            this.onload();
+        });
+    }
+};
+
+const state = await import("../src/userplugins/localAvatarDecorations/state.ts");
+const selection = { version: 1, kind: "discord", references: [{ type: "sku", skuId: "1220513974750806128" }] };
+const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRuoAAAAASUVORK5CYII=", "base64");
+
+test("selection applies only to self, survives restart, and resets to native", async () => {
+    userId = "self";
+    state.start();
+    await state.loadCurrent();
+    assert.equal(await state.setSelection("self", selection), true);
+    assert.equal(await state.setSelection("other", selection), false);
+    assert.match(state.useAccountUrl({ id: "self" }), /\/static$/);
+    assert.match(state.urlFor(state.useAvatarSources({ id: "self" }), true), /\/animated$/);
+    assert.equal(state.useAvatarSources({ id: "other" }), undefined);
+
+    state.stop();
+    assert.equal(state.useAccountUrl({ id: "self" }), undefined);
+    state.start();
+    await state.loadCurrent();
+    assert.match(state.useAccountUrl({ id: "self" }), /\/static$/);
+
+    userId = "other";
+    await state.loadCurrent();
+    assert.equal(state.useAccountUrl({ id: "other" }), undefined);
+    userId = "self";
+    await state.loadCurrent();
+    assert.equal(await state.setSelection("self"), true);
+    assert.equal(state.useAccountUrl({ id: "self" }), undefined);
+    assert.equal(db.has("localAvatarDecorations:v1:self"), false);
+});
+
+test("keeps local files binary and failed imports or CDN assets leave the current choice alone", async () => {
+    await state.setSelection("self", { version: 1, kind: "local", filename: "frame.png", image: new Blob([png]) });
+    assert.match(state.useAccountUrl({ id: "self" }), /^data:image\/png;base64,/);
+    assert.ok(db.get("localAvatarDecorations:v1:self").selection.image instanceof Blob);
+    blocked = true;
+    await assert.rejects(state.setSelection("self", selection), /Couldn't load/);
+    assert.match(state.useAccountUrl({ id: "self" }), /^data:image\/png;base64,/);
+    blocked = false;
+});
+
+test("ignores an image load that finishes after the account changes", async () => {
+    heldImage = [];
+    const pending = state.setSelection("self", selection);
+    const callbacks = heldImage;
+    heldImage = undefined;
+    userId = "another";
+    state.clearSession();
+    callbacks.forEach(run => run());
+    assert.equal(await pending, false);
+    assert.equal(state.useAccountUrl({ id: "another" }), undefined);
+    assert.equal(db.get("localAvatarDecorations:v1:self").selection.kind, "local");
+    state.stop();
+});
+
+test("nameplates, effects, and frames persist independently beside the avatar decoration", async () => {
+    const wearables = await import("../src/userplugins/localAvatarDecorations/wearables.ts");
+    const nameStyles = await import("../src/userplugins/localAvatarDecorations/nameStyles.ts");
+    userId = "self";
+    state.start();
+    await state.loadCurrent();
+    const effect = { type: 1, skuId: "1220513974750806128", effects: [{ src: "effect" }] };
+    const nameplate = { type: 2, skuId: "1220513974750806129", asset: "nameplates/example" };
+    const frame = { type: 3, skuId: "1220513974750806130", layers: [{ id: "100" }], innerWidth: 340 };
+    await Promise.all([effect, nameplate, frame].map(item => wearables.setLocalWearable("self", item.type, item)));
+    assert.deepEqual(wearables.useLocalNameplate({ id: "self" }), nameplate);
+    assert.equal(wearables.useLocalNameplate({ id: "someone-else" }), undefined);
+    assert.deepEqual(wearables.getLocalProfileItem(frame.skuId), frame);
+    assert.match(state.useAccountUrl({ id: "self" }), /^data:image\/png/);
+
+    class Profile { greet() { return "hello"; } }
+    const original = Object.assign(new Profile(), { userId: "self", profileFrame: { skuId: "real" } });
+    const display = wearables.useLocalDisplayProfile(original, "self");
+    assert.equal(display.greet(), "hello");
+    assert.equal(display.profileFrame.skuId, frame.skuId);
+    assert.equal(display.profileEffect.skuId, effect.skuId);
+    assert.equal(original.profileFrame.skuId, "real");
+
+    const style = { fontId: 8, effectId: 2, colors: nameStyles.nameStylePalette(2, [0xffffff]) };
+    assert.equal(await nameStyles.setLocalNameStyle("self", style), true);
+    assert.equal(nameStyles.useLocalNameStyle("other"), undefined);
+    nameStyles.clearLocalNameStyle();
+    await nameStyles.loadLocalNameStyle();
+    assert.deepEqual(nameStyles.useLocalNameStyle("self"), style);
+    await assert.rejects(nameStyles.setLocalNameStyle("self", { ...style, colors: [0x1000000] }), /supported font/);
+    const savedLook = { avatar: state.useActive()?.selection, equipped: { ...wearables.useEquipped("self") }, nameStyle: style };
+    assert.equal(await wearables.applyLocalLook("self"), true);
+    assert.equal(state.useActive(), undefined);
+    assert.equal(nameStyles.useLocalNameStyle("self"), undefined);
+    assert.deepEqual(wearables.useEquipped("self"), {});
+    assert.equal(await wearables.applyLocalLook("self", savedLook), true);
+    assert.match(state.useAccountUrl({ id: "self" }), /^data:image\/png/);
+    assert.deepEqual(wearables.useEquipped("self"), { 1: effect, 2: nameplate, 3: frame });
+    assert.deepEqual(nameStyles.useLocalNameStyle("self"), style);
+
+    wearables.clearLocalWearables();
+    await wearables.loadLocalWearables();
+    assert.deepEqual(wearables.useEquipped("self"), { 1: effect, 2: nameplate, 3: frame });
+    await wearables.setLocalWearable("self", 3);
+    assert.deepEqual(wearables.useEquipped("self"), { 1: effect, 2: nameplate });
+    wearables.clearLocalWearables();
+    state.stop();
+});
+
+test("favorites survive reload per account and changing stars doesn't affect the worn look", async () => {
+    const favorites = await import("../src/userplugins/localAvatarDecorations/favorites.ts");
+    userId = "self";
+    state.start();
+    await state.loadCurrent();
+    await favorites.loadFavorites();
+    const entry = { type: 0, key: "0:sku:1220513974750806128", label: "Demo", selection };
+    assert.equal(await favorites.setFavorite("self", entry, true), true);
+    assert.equal(await favorites.setFavorite("self", entry, true), true);
+    assert.deepEqual(favorites.useFavorites(), [entry]);
+    const avatarBefore = state.useActive()?.selection;
+    favorites.clearFavoritesSession();
+    await favorites.loadFavorites();
+    assert.deepEqual(favorites.useFavorites(), [entry]);
+    userId = "someone-else";
+    await favorites.loadFavorites();
+    assert.deepEqual(favorites.useFavorites(), []);
+    assert.equal(await favorites.setFavorite("self", entry, false), false);
+    userId = "self";
+    await favorites.loadFavorites();
+    assert.equal(await favorites.setFavorite("self", entry, false), true);
+    assert.deepEqual(favorites.useFavorites(), []);
+    await state.loadCurrent();
+    assert.deepEqual(state.useActive()?.selection, avatarBefore);
+    favorites.clearFavoritesSession();
+    state.stop();
+});
+
+test("Decor and gallery art apply and restore without replacing other cosmetic slots", async () => {
+    userId = "self";
+    state.start();
+    await state.loadCurrent();
+    const hash = "0123456789abcdef0123456789abcdef";
+    assert.equal(await state.setSelection("self", { version: 1, kind: "decor", hash, animated: true, label: "Blue Portal" }), true);
+    assert.match(state.useAccountUrl({ id: "self" }), new RegExp(hash + "\\.png$"));
+    assert.match(state.urlFor(state.useAvatarSources({ id: "self" }), true), /\/a_/);
+    const url = "https://discord-decoration.art/decorations/trick_pumpkin.png";
+    assert.equal(await state.setSelection("self", { version: 1, kind: "gallery", url, label: "Trick Pumpkin" }), true);
+    await state.loadCurrent();
+    assert.equal(state.useAccountUrl({ id: "self" }), url);
+    assert.equal(state.useAccountUrl({ id: "other" }), undefined);
+    state.stop();
+});
+
+test("animated GIF imports use the original animation and a PNG fallback, and survive reload", async t => {
+    const bytes = Buffer.from("R0lGODlhAgACAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQADwAAACwAAAAAAgACAAAIBgABCAQQEAAh+QQBDwABACwAAAAAAgACAIEAgP8AAAAAAAAAAAAIBgABCAQQEAA7", "base64");
+    const poster = "data:image/png;base64," + png.toString("base64");
+    let closed = 0;
+    let invalid = false;
+    const bitmap = { width: 2, height: 2, close: () => { closed++; } };
+    globalThis.createImageBitmap = async file => {
+        assert.equal(file.type, "image/gif");
+        assert.deepEqual(Buffer.from(await file.arrayBuffer()), bytes);
+        if (invalid) throw new Error("unsupported image");
+        return bitmap;
+    };
+    globalThis.document = {
+        createElement(tag) {
+            assert.equal(tag, "canvas");
+            return {
+                getContext(type) {
+                    assert.equal(type, "2d");
+                    return { drawImage: (...args) => assert.deepEqual(args, [bitmap, 0, 0]) };
+                },
+                toDataURL(type) {
+                    assert.equal(type, "image/png");
+                    assert.equal(this.width, 2);
+                    assert.equal(this.height, 2);
+                    return poster;
+                }
+            };
+        }
+    };
+    t.after(() => {
+        delete globalThis.createImageBitmap;
+        delete globalThis.document;
+        state.stop();
+    });
+    userId = "self";
+    state.start();
+    await state.loadCurrent();
+    const gif = { version: 1, kind: "local", filename: "animated.gif", image: new Blob([bytes]) };
+    assert.equal(await state.setSelection("self", gif), true);
+    const active = state.useAvatarSources({ id: "self" });
+    assert.equal(state.useAccountUrl({ id: "self" }), poster);
+    assert.equal(state.urlFor(active, false), poster);
+    assert.equal(state.urlFor(active, true), "data:image/gif;base64," + bytes.toString("base64"));
+    assert.equal(closed, 1);
+    const saved = db.get("localAvatarDecorations:v1:self").selection;
+    assert.deepEqual(Buffer.from(await saved.image.arrayBuffer()), bytes);
+
+    invalid = true;
+    await assert.rejects(state.setSelection("self", gif), /couldn't decode that GIF/);
+    assert.equal(state.useAccountUrl({ id: "self" }), poster);
+    invalid = false;
+    await state.loadCurrent();
+    assert.equal(state.useActive().label, "animated.gif");
+    assert.equal(closed, 2);
+});
+
+test("the wardrobe lists favorites first, history next, and Decor collections last", async () => {
+    const { buildPickerGroups, pickerTypes } = await import("../src/userplugins/localAvatarDecorations/picker.ts");
+    const { avatarEntry } = await import("../src/userplugins/localAvatarDecorations/assets.ts");
+    const { parseDecorCatalog } = await import("../src/userplugins/localAvatarDecorations/decor.ts");
+    const catalog = parseDecorCatalog([{ id: "p", name: "Portal Collection", decorations: [
+        { hash: "a".repeat(32), alt: "Blue Portal" }, { hash: "b".repeat(32), alt: "Orange Portal" }
+    ] }]);
+    const [blue, orange] = catalog[0].items;
+    const recent = avatarEntry(selection, "Newly worn");
+    const groups = buildPickerGroups([orange], [recent, orange], [], catalog, "");
+    assert.deepEqual(groups.slice(0, 4).map(group => group.type), pickerTypes);
+    assert.deepEqual(groups[0].items, [orange, recent]);
+    assert.deepEqual(groups.at(-1).items, [blue]);
+    assert.deepEqual(buildPickerGroups([orange], [recent], [], catalog, " collection ")[0].items, [blue, orange]);
+    assert.deepEqual(buildPickerGroups([orange], [recent], [], catalog, "nameplates").map(group => group.type), [2]);
+    assert.deepEqual(buildPickerGroups([orange], [recent], [], catalog, "no matches"), []);
+});
+
+test("recent choices are capped, deduplicated and isolated by account", async () => {
+    const history = await import("../src/userplugins/localAvatarDecorations/history.ts");
+    const { avatarEntry } = await import("../src/userplugins/localAvatarDecorations/assets.ts");
+    await history.loadHistory("recent-a");
+    const entries = Array.from({ length: 14 }, (_, i) => avatarEntry({
+        ...selection, references: [{ type: "hash", hash: "hash-" + i }]
+    }, String(i)));
+    await Promise.all(entries.map(entry => history.recordRecent("recent-a", entry)));
+    assert.deepEqual(history.useHistory("recent-a").map(entry => entry.label), entries.slice(-12).reverse().map(entry => entry.label));
+    assert.deepEqual(history.useHistory("recent-b"), []);
+    await history.recordRecent("recent-a", entries[5]);
+    assert.equal(history.useHistory("recent-a")[0].key, entries[5].key);
+    assert.equal(history.useHistory("recent-a").length, 12);
+    history.clearHistorySession();
+    assert.deepEqual(history.useHistory("recent-a"), []);
+    await history.loadHistory("recent-b");
+    assert.deepEqual(history.useHistory("recent-b"), []);
+    await history.loadHistory("recent-a");
+    assert.equal(history.useHistory("recent-a")[0].key, entries[5].key);
+    history.clearHistorySession();
+});
+
+test("display name previews derive a temporary font or effect without changing the selected style", async () => {
+    const { defaultNameStyle, isLocalNameStyle, withNameStyleChoice } =
+        await import("../src/userplugins/localAvatarDecorations/nameStyles.ts");
+    const chosen = withNameStyleChoice(defaultNameStyle, "fontId", 8);
+    const fontPreview = withNameStyleChoice(chosen, "fontId", 15);
+    const effectPreview = withNameStyleChoice(chosen, "effectId", 7);
+    assert.deepEqual(fontPreview, { fontId: 15, effectId: 1, colors: [] });
+    assert.equal(effectPreview.fontId, chosen.fontId);
+    assert.equal(effectPreview.effectId, 7);
+    assert.equal(effectPreview.colors.length, 5);
+    assert.ok(isLocalNameStyle(effectPreview));
+    assert.deepEqual(chosen, { fontId: 8, effectId: 1, colors: [] });
+    assert.equal(withNameStyleChoice(chosen, "effectId", chosen.effectId), chosen);
+    assert.deepEqual(withNameStyleChoice(effectPreview, "effectId", 1).colors, [effectPreview.colors[0]]);
+});
+
+test("sync is opt-in and connects local avatars to an authenticated relay", async t => {
+    const { createRelay, digestKey } = await import("../relay/server.mjs");
+    const { relayFetch } = await import("./relay-wire.mjs");
+    const relay = await import("../src/userplugins/localAvatarDecorations/relayClient.ts");
+    const origin = "http://127.0.0.1:8787";
+    const ownId = "1220513974750806128";
+    const peerId = "1220513974750806129";
+    const ownKey = ownId + "." + "a".repeat(64);
+    const peerKey = peerId + "." + "b".repeat(64);
+    const server = createRelay({ [ownId]: digestKey(ownKey), [peerId]: digestKey(peerKey) });
+    const send = relayFetch(server);
+    let requests = 0;
+    const originalFetch = globalThis.fetch;
+    const originalWeb = globalThis.IS_WEB;
+    globalThis.IS_WEB = true;
+    globalThis.fetch = (...args) => { requests++; return send(...args); };
+    t.after(() => {
+        relay.clearRelaySession();
+        state.stop();
+        server.emit("close");
+        globalThis.fetch = originalFetch;
+        globalThis.IS_WEB = originalWeb;
+    });
+    const peerHeaders = { Authorization: "Bearer " + peerKey };
+    const seenByPeer = () => send(origin + "/v1/looks", { headers: peerHeaders }).then(response => response.json());
+    const until = async predicate => {
+        for (let i = 0; i < 80; i++) {
+            if (await predicate()) return;
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        assert.fail("Timed out waiting for relay updates");
+    };
+
+    userId = ownId;
+    state.start();
+    await state.loadCurrent();
+    await relay.loadRelay();
+    assert.equal(requests, 0);
+    assert.equal(await state.setSelection(ownId, { version: 1, kind: "local", filename: "shared.png", image: new Blob([png]) }), true);
+    assert.equal(requests, 0);
+
+    const otherLook = { kind: "decor", hash: "a".repeat(32), animated: true };
+    const put = await send(origin + "/v1/me", { method: "POST", headers: { ...peerHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify(otherLook) });
+    assert.equal(put.status, 200);
+    await assert.rejects(relay.connectRelay(origin, peerKey), /your Discord user ID/);
+    await relay.connectRelay(origin, ownKey);
+    await until(() => !!state.useAvatarSources({ id: peerId }));
+    assert.match(state.useAvatarSources({ id: peerId }).staticUrl, /ugc\.decor\.fieryflames\.dev/);
+    assert.match(state.useAccountUrl({ id: ownId }), /^data:image\/png/);
+    assert.equal((await seenByPeer()).looks.some(item => item.userId === ownId), false);
+
+    await relay.changeRelaySharing(true);
+    await until(async () => (await seenByPeer()).looks.some(item => item.userId === ownId && item.look.kind === "file"));
+    const shared = (await seenByPeer()).looks.find(item => item.userId === ownId);
+    const file = await send(origin + "/v1/art/" + ownId + "/" + shared.revision, { headers: peerHeaders });
+    assert.deepEqual(Buffer.from(await file.arrayBuffer()), png);
+    await relay.changeRelaySharing(false);
+    assert.equal((await seenByPeer()).looks.some(item => item.userId === ownId), false);
+    await until(() => !!state.useAvatarSources({ id: peerId }));
+    await relay.disconnectRelay();
+    assert.equal(state.useAvatarSources({ id: peerId }), undefined);
+    assert.match(state.useAccountUrl({ id: ownId }), /^data:image\/png/);
+});
+
+for (const httpsProxy of [false, true]) {
+    test(httpsProxy ? "Vesktop signs behind a public HTTPS proxy and syncs to its HTTP upstream"
+        : "the public relay connects and shares the current avatar after one verified Discord sign-in", async t => {
+        const { mkdtemp, rm } = await import("node:fs/promises");
+        const { join } = await import("node:path");
+        const { tmpdir } = await import("node:os");
+        const { createRelay } = await import("../relay/server.mjs");
+        const { createDiscordAuth } = await import("../relay/oauth.mjs");
+        const { relayFetch } = await import("./relay-wire.mjs");
+        const sync = await import("../src/userplugins/localAvatarDecorations/relayClient.ts");
+        const origin = "https://decors.example.com";
+        const ownId = "1220513974750806132";
+        const dir = await mkdtemp(join(tmpdir(), "local-wardrobe-oauth-"));
+        t.after(() => rm(dir, { recursive: true, force: true }));
+        const oauth = await createDiscordAuth({
+            origin, httpsProxy, clientId: "1220513974750806128", clientSecret: "mock-secret", file: join(dir, "sessions.json"),
+            fetcher: async url => {
+                if (url.endsWith("/token/revoke")) return new Response(null, { status: 204 });
+                if (url.endsWith("/users/@me")) return Response.json({ id: ownId });
+                return Response.json({ access_token: "mock-discord-token", scope: "identify", token_type: "Bearer" });
+            }
+        });
+        const server = createRelay({}, { oauth });
+        const wire = relayFetch(server);
+        const send = (url, opts) => wire(url.replace("https:", "http:"), opts);
+        let credential;
+        let synced = false;
+        const originalFetch = globalThis.fetch;
+        const originalWeb = globalThis.IS_WEB;
+        globalThis.IS_WEB = true;
+        globalThis.fetch = async (url, options) => {
+            const response = await send(url, options);
+            if (url.endsWith("/v1/auth/claim") && response.status === 200) credential = (await response.clone().json()).key;
+            if (url.endsWith("/v1/me") && options.method === "POST" && response.status === 200) {
+                assert.equal(!!options.headers["X-Relay-Proof"], httpsProxy);
+                synced = true;
+            }
+            return response;
+        };
+        t.after(() => {
+            sync.clearRelaySession();
+            state.stop();
+            server.emit("close");
+            globalThis.fetch = originalFetch;
+            globalThis.IS_WEB = originalWeb;
+        });
+
+        userId = ownId;
+        state.start();
+        await state.loadCurrent();
+        assert.equal(await state.setSelection(ownId, { version: 1, kind: "local", filename: "shared.png", image: new Blob([png]) }), true);
+        assert.equal(await sync.inspectRelay(origin), "discord");
+        const pair = await sync.beginRelayVerification(origin);
+        assert.equal(sync.relayAuthorizationLink(origin, pair.authorizeUrl), pair.authorizeUrl);
+        assert.equal(!!pair.signingKey, httpsProxy);
+        const altered = new URL(pair.authorizeUrl);
+        altered.searchParams.set("scope", "identify email");
+        assert.equal(sync.relayAuthorizationLink(origin, altered.href), undefined);
+        assert.equal(sync.relayAuthorizationLink("https://elsewhere.example", pair.authorizeUrl), undefined);
+        assert.equal(sync.relayAuthorizationLink(origin, pair.authorizeUrl.replace("discord.com", "discord.example")), undefined);
+        assert.equal(await sync.claimRelayVerification(pair, new AbortController().signal), false);
+        assert.equal(credential, undefined);
+        const query = new URLSearchParams({ code: "authorization-code", iss: "https://discord.com",
+            state: new URL(pair.authorizeUrl).searchParams.get("state") });
+        assert.equal((await send(origin + "/oauth/discord/callback?" + query)).status, 200);
+        assert.equal(await sync.claimRelayVerification(pair, new AbortController().signal), true);
+        assert.equal(sync.useSyncStatus().share, true);
+        for (let i = 0; i < 80 && !synced; i++) await new Promise(resolve => setTimeout(resolve, 20));
+        assert.ok(synced, "An already-equipped avatar automatically synced after verification.");
+        await sync.disconnectRelay();
+        assert.equal((await send(origin + "/v1/looks", { headers: { Authorization: "Bearer " + credential } })).status, 401);
+        assert.match(state.useAccountUrl({ id: ownId }), /^data:image\/png/);
+    });
+}
+
+test("the approved Vesktop bridge syncs a signed plain HTTP look without exposing an arbitrary fetch", async t => {
+    const { mkdtemp, rm } = await import("node:fs/promises");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const { createRelay } = await import("../relay/server.mjs");
+    const { createDiscordAuth } = await import("../relay/oauth.mjs");
+    const { relayFetch } = await import("./relay-wire.mjs");
+    const sync = await import("../src/userplugins/localAvatarDecorations/relayClient.ts");
+    const origin = "http://203.0.113.10:8443";
+    const ownId = "1220513974750806133";
+    const dir = await mkdtemp(join(tmpdir(), "local-wardrobe-plain-http-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const oauth = await createDiscordAuth({
+        origin, allowHttp: true, clientId: "1220513974750806128", clientSecret: "mock-secret", file: join(dir, "sessions.json"),
+        fetcher: async url => {
+            if (url.endsWith("/token/revoke")) return new Response(null, { status: 204 });
+            if (url.endsWith("/users/@me")) return Response.json({ id: ownId });
+            return Response.json({ access_token: "mock-discord-token", scope: "identify", token_type: "Bearer" });
+        }
+    });
+    let server = createRelay({}, { oauth });
+    const bridgeEvent = { senderFrame: { url: "https://discord.com/channels/@me", parent: null } };
+    const previousSettings = globalThis.testNativeSettings;
+    const previousNative = globalThis.VencordNative;
+    const previousFetch = globalThis.fetch;
+    const previousWeb = globalThis.IS_WEB;
+    globalThis.testNativeSettings = { store: { customCspRules: { "203.0.113.10:8443": ["connect-src"] } } };
+    const { requestHttpRelay } = await import("../src/userplugins/localAvatarDecorations/native.ts");
+
+    let credential;
+    const posted = [];
+    globalThis.IS_WEB = false;
+    globalThis.VencordNative = {
+        pluginHelpers: { LocalAvatarDecorations: { requestHttpRelay: input => requestHttpRelay(bridgeEvent, input) } },
+        csp: { isDomainAllowed: async () => true }
+    };
+    globalThis.fetch = async (url, opts) => {
+        assert.equal(new URL(url).origin, origin);
+        assert.equal(opts.redirect, "error");
+        const response = await relayFetch(server)(url, opts);
+        if (url.endsWith("/v1/auth/claim") && response.status === 200) credential = (await response.clone().json()).key;
+        if (opts.method === "POST") posted.push({ path: new URL(url).pathname, status: response.status, signed: !!opts.headers["X-Relay-Proof"] });
+        return response;
+    };
+    t.after(() => {
+        sync.clearRelaySession();
+        state.stop();
+        server.emit("close");
+        globalThis.testNativeSettings = previousSettings;
+        globalThis.VencordNative = previousNative;
+        globalThis.fetch = previousFetch;
+        globalThis.IS_WEB = previousWeb;
+    });
+
+    await assert.rejects(requestHttpRelay(bridgeEvent, { origin, method: "GET", path: "//example.com" }), /Invalid relay route/);
+    await assert.rejects(requestHttpRelay(bridgeEvent, { origin: "http://127.0.0.1:8123", method: "GET", path: "/v1/info" }), /not approved/);
+    await assert.rejects(requestHttpRelay(bridgeEvent, { origin, method: "GET", path: "/v1/looks", key: ownId + "." + "a".repeat(64) }), /signed credential/);
+    await assert.rejects(requestHttpRelay({ senderFrame: { url: "https://evil.example/", parent: null } },
+        { origin, method: "GET", path: "/v1/info" }), /Unexpected Discord frame/);
+
+    userId = ownId;
+    state.start();
+    await state.loadCurrent();
+    await state.setSelection(ownId, { version: 1, kind: "local", filename: "shared.png", image: new Blob([png]) });
+    assert.equal(await sync.inspectRelay(origin), "discord");
+    const pair = await sync.beginRelayVerification(origin);
+    assert.equal(pair.signingKey.type, "private");
+    assert.equal(pair.signingKey.extractable, false);
+    assert.equal(sync.relayAuthorizationLink(origin, pair.authorizeUrl), pair.authorizeUrl);
+    const query = new URLSearchParams({ code: "authorization-code", iss: "https://discord.com",
+        state: new URL(pair.authorizeUrl).searchParams.get("state") });
+    assert.equal((await relayFetch(server)(origin + "/oauth/discord/callback?" + query)).status, 200);
+    assert.equal(await sync.claimRelayVerification(pair, new AbortController().signal), true);
+    for (let i = 0; i < 80 && !posted.some(row => row.path === "/v1/me" && row.status === 200 && row.signed); i++) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.ok(posted.some(row => row.path === "/v1/me" && row.status === 200 && row.signed));
+    server.emit("close");
+    server = createRelay({}, { oauth });
+    await sync.disconnectRelay();
+    assert.ok(posted.some(row => row.path === "/v1/auth/logout" && row.status === 428));
+    assert.ok(posted.some(row => row.path === "/v1/auth/logout" && row.status === 204));
+    const revoked = await relayFetch(server)(origin + "/v1/looks", { headers: { Authorization: "Bearer " + credential } });
+    assert.equal(revoked.status, 401);
+});
+
+test("the approved native relay hostname connects to a pinned public address and rejects private DNS answers", async t => {
+    const { requestHttpRelay } = await import("../src/userplugins/localAvatarDecorations/native.ts");
+    const previousSettings = globalThis.testNativeSettings;
+    const previousDns = globalThis.testDns;
+    const previousFetch = globalThis.testPinnedRelayFetch;
+    const frame = { senderFrame: { url: "https://discord.com/channels/@me", parent: null } };
+    t.after(() => {
+        globalThis.testNativeSettings = previousSettings;
+        globalThis.testDns = previousDns;
+        globalThis.testPinnedRelayFetch = previousFetch;
+    });
+    globalThis.testNativeSettings = { store: { customCspRules: { "relay.example.test:51820": ["connect-src"] } } };
+    const seen = [];
+    globalThis.testPinnedRelayFetch = async (target, method, headers) => {
+        seen.push({ target, method, host: headers.Host });
+        return Response.json({ mode: "discord" });
+    };
+    globalThis.testDns = async (_host, family) => family === 4 ? ["10.0.0.8", "93.184.216.34"] : [];
+    const input = { origin: "http://relay.example.test:51820", method: "GET", path: "/v1/info" };
+    assert.equal((await requestHttpRelay(frame, input)).status, 200);
+    assert.deepEqual(seen, [{ target: "http://93.184.216.34:51820/v1/info", method: "GET", host: "relay.example.test:51820" }]);
+    globalThis.testDns = async (_host, family) => family === 4 ? ["127.0.0.1", "169.254.169.254"] : ["::1", "fd00::1"];
+    await assert.rejects(requestHttpRelay(frame, input), /does not resolve to a public IP/);
+    assert.equal(seen.length, 1);
+});

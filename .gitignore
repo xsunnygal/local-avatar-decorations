@@ -1,0 +1,14 @@
+/members.json
+/members.json.*.tmp
+/local-avatar-decorations.zip
+/relay.env
+/sessions.json
+/sessions.json.*.tmp
+/local-avatar-decorations-vesktop.zip
+/local-avatar-decorations-vencord-source.tar.gz
+/RELEASE-SHA256SUMS.txt
+.env
+.env.*
+!.env.example
+*.pem
+*.key
