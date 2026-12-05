@@ -84,6 +84,12 @@ export function urlFor(sources: ImageSources, canAnimate: boolean) {
     return canAnimate && sources.animatedUrl ? sources.animatedUrl : sources.staticUrl;
 }
 
+export function useAvatarUrl(user: { id?: string; } | null | undefined, override: unknown,
+    canAnimate: boolean, nativeUrl?: string | null) {
+    const local = useAvatarSources(user);
+    return override === undefined && local ? urlFor(local, canAnimate) : nativeUrl;
+}
+
 export function useAccountUrl(user?: { id?: string; } | null, nativeUrl?: string | null) {
     return useAvatarSources(user)?.staticUrl ?? nativeUrl;
 }

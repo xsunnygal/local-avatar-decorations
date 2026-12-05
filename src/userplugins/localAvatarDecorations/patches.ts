@@ -5,23 +5,11 @@
 export const patches = [
     {
         find: "isAvatarDecorationAnimating:",
-        group: true,
-        replacement: [
-            {
-                // Add a render-only subscription where the shared avatar hook unpacks its props.
-                match: /({user:(\i),[^{}]{0,192}avatarDecorationOverride:\i[^{}]{0,192}\}=\i,)(?=\[)/,
-                replace: "$1vcLocalAvatar=$self.useAvatarSources($2),"
-            },
-            {
-                // Use the local URL on the regular avatar, leaving explicit Shop previews alone.
-                match: /(?<=avatarDecorationOverride:(\i)[^;]{1,950})(?<=\.useMemo\(\(\)=>)(?=[^;]{1,250}?\{avatarDecoration:[^,]{1,160},canAnimate:(\i),size:\i\})/,
-                replace: "void 0===$1&&vcLocalAvatar?$self.urlFor(vcLocalAvatar,$2):"
-            },
-            {
-                match: /(?<=\{avatarDecoration:[^,]{1,160},canAnimate:\i,size:\i\}\),\[)/,
-                replace: "vcLocalAvatar,"
-            }
-        ]
+        replacement: {
+            // Keep Discord's memo and any earlier decoration hooks intact.
+            match: /(?<={user:(\i),[^{}]{0,192}avatarDecorationOverride:(\i)[^{}]{0,192}\}=\i,[\s\S]{1,1800}?avatarDecorationSrc:)([^;{}]{1,300}?)(?=,isAvatarDecorationAnimating:(\i))/,
+            replace: "$self.useAvatarUrl($1,$2,$4,$3)"
+        }
     },
     {
         find: "#{intl::USER_PROFILE_ACCOUNT_POPOUT_BUTTON_A11Y_LABEL}",
@@ -41,18 +29,29 @@ export const patches = [
     },
     {
         find: ".collectibles?.nameplate)??",
-        replacement: {
-            // Convert the selected nameplate with the same palette and asset code as an equipped nameplate.
-            match: /return (\i\.useMemo\(\(\)=>\{if\(null!=(\i)\)return(\(0,\i\.\i\))\(\i\?\.collectibles\?\.nameplate\)\?\?\2\.nameplate\},\[\i,\2\]\))/,
-            replace: "let vcRealNameplate=$1,vcLocalNameplate=$self.useLocalNameplate($2);return vcLocalNameplate?$3(vcLocalNameplate):vcRealNameplate"
-        }
+        group: true,
+        replacement: [
+            {
+                // Subscribe outside the memo so native and other plugins' hooks still run every render.
+                match: /(?<={user:(\i),guildId:\i\}=\i,[^;]{1,480};)return(?=\s+[^;]{0,480}?\.useMemo\([\s\S]{1,380}?\.collectibles\?\.nameplate\)\?\?)/,
+                replace: "let vcLadNameplate=$self.useLocalNameplate($1);return"
+            },
+            {
+                match: /(?<=\(0,\i\.\i\)\()(\i\?\.collectibles\?\.nameplate)(?=\)\?\?)/,
+                replace: "vcLadNameplate??$1"
+            },
+            {
+                match: /(?<=vcLadNameplate\?\?\i\?\.collectibles\?\.nameplate\)[\s\S]{1,150}?,\[)[^\]]{0,110}(?=\]\))/,
+                replace: (dependencies: string) => dependencies ? "vcLadNameplate," + dependencies : "vcLadNameplate"
+            }
+        ]
     },
     {
         find: "getPreviewPronouns(",
         replacement: {
-            // Override a copy of the reactive display model, not the account or profile stores.
-            match: /\breturn\s*(\(0,\i\.\i\)\(\[\i\.default,\i\.\i\],\(\)=>null==(\i)\?null:\i\(\2,\i,\[\i\.default,\i\.\i\]\)\))(?=\})/,
-            replace: "return $self.useLocalDisplayProfile($1,$2)"
+            // Wrap the completed selector. Its dependency list may be extended by other plugins.
+            match: /(\bfunction \i\((\i),\i\)\{return\s*)(\(0,\i\.\i\)\(\[[^\]{};]{1,160}\],\(\)=>null==\2\?null:[^{};]{1,420}\))(?=;?\})/,
+            replace: "$1 $self.useLocalDisplayProfile($3,$2)"
         }
     },
     {

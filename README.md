@@ -19,7 +19,7 @@ pnpm install --frozen-lockfile
 pnpm build --dev
 ```
 
-Use the resulting `dist` folder in Vesktop as described above. The release build uses [Vencord v1.15.16, commit `383409e`](https://github.com/Vendicated/Vencord/tree/383409e6a6ec9008ee8a7496500f1e75f17824d1). The corresponding Vencord source with the plugin already included is also available as `local-avatar-decorations-vencord-source.tar.gz`. Stock Vencord builds do not include this user plugin. For Discord Desktop instead of Vesktop, use the [Vencord source injection instructions](https://docs.vencord.dev/installing/#installing-your-custom-build).
+Use the resulting `dist` folder in Vesktop as described above. The release build uses [Vencord commit `4a96887e`](https://github.com/Vendicated/Vencord/tree/4a96887e7ce14119a5f48b5cf13819fc1908ba3b). The corresponding Vencord source with the plugin already included is also available as `local-avatar-decorations-vencord-source.tar.gz`. Stock Vencord builds do not include this user plugin. For Discord Desktop instead of Vesktop, use the [Vencord source injection instructions](https://docs.vencord.dev/installing/#installing-your-custom-build).
 
 ## Use it
 
@@ -33,7 +33,7 @@ Use the resulting `dist` folder in Vesktop as described above. The release build
 - **From a link.** Paste a Discord decoration CDN URL, item SKU, legacy asset hash, or public Decor artwork URL in **Avatar → Import**, then choose **Preview** and **Apply**.
 - **From disk.** Select **Choose PNG, APNG, or GIF** under **Avatar → Import**, preview the result, and choose **Apply**. A square transparent image works best. The limit is 2 MiB and 1024 × 1024 pixels. Animated imports follow Discord's normal avatar animation settings. Grid thumbnails and non-animating views use a still frame.
 
-The plugin hooks Discord's avatar, nameplate, and profile rendering, as well as the Shop's item details. The Buy button is untouched. Discord updates can change these hooks. If the Shop button is missing or your appearance doesn't change, check the DevTools console for a LocalAvatarDecorations patch warning.
+The plugin hooks Discord's avatar, nameplate, and profile rendering, as well as the Shop's item details. The Buy button is untouched. Discord updates can change these hooks. If a cosmetic works in one place but not another, open DevTools with **Ctrl + Shift + I**, filter the Console for `LocalAvatarDecorations`, and reload. Report any **patch had no effect** or **patch failed** warning, the affected cosmetic, your Vencord commit, and whether `EditUsers` or `Decor` is enabled. Shop patches can be lazy, so open the affected item's Shop details before checking them. An individual cosmetic patch failure does not disable the Wardrobe or sync.
 
 If you installed an earlier version, replace the plugin folder in your Vencord checkout, run `pnpm build --dev` again, and fully quit and restart Vesktop.
 

@@ -22,7 +22,7 @@ import { clearLocalNameStyle, loadLocalNameStyle, useLocalNameStyle } from "./na
 import { patches } from "./patches";
 import { clearRelaySession, loadRelay } from "./relayClient";
 import { RelaySettings } from "./relaySettings";
-import { clearSession, currentUserId, isEnabled, loadCurrent, setSelection, start, stop, urlFor, useAccountUrl, useActive, useAvatarSources } from "./state";
+import { clearSession, currentUserId, isEnabled, loadCurrent, setSelection, start, stop, useAccountUrl, useActive, useAvatarUrl } from "./state";
 import { errorMessage, isEntryWorn, WardrobePanel, wearEntry } from "./wardrobe";
 import { clearLocalWearables, getLocalProfileItem, loadLocalWearables, useEquipped, useLocalDisplayProfile, useLocalNameplate } from "./wearables";
 
@@ -165,9 +165,8 @@ const plugin = definePlugin({
         clearHistorySession();
         clearLocalNameStyle();
     },
-    useAvatarSources,
+    useAvatarUrl,
     useAccountUrl,
-    urlFor,
     renderShopWear,
     renderShopFavorite,
     renderProfileWardrobe,

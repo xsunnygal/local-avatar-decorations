@@ -178,24 +178,35 @@ function patchFixture(original, patch) {
     for (const item of [patch.replacement].flat()) {
         const match = new RegExp(item.match.source.replaceAll("\\i", "[A-Za-z_$][\\w$]*"), "g");
         assert.equal(Array.from(original.matchAll(match)).length, 1, match.source);
-        original = original.replace(match, item.replace.replaceAll("$self", "plugin"));
+        original = original.replace(match, typeof item.replace === "function"
+            ? item.replace : item.replace.replaceAll("$self", "plugin"));
     }
     return original;
 }
 
-test("patched avatar hook leaves native explicit previews and other users alone", () => {
-    const fixture = `function(e){let{user:u,guildId:g,size:s,avatarDecorationOverride:o,onlyAnimateOnHoverOrFocus:v=!1}=e,[q,w]=[0,0],{canAnimate:a}=e,n={url:"native"},p=e.placeholder,r=R.useMemo(()=>null!=p&&""!==p?p:(0,Icons.f)({avatarDecoration:void 0!==o?o:n,canAnimate:a,size:s}),[p,o,n,a,s]);return{avatarDecorationSrc:r,isAvatarDecorationAnimating:a}}`;
-    const patched = patchFixture(fixture, patches[0]);
-    assert.match(patched, /\[vcLocalAvatar,p,o,n,a,s\]/);
-    const hook = new Function("R", "Icons", "plugin", `return (${patched})`)(
-        { useMemo: fn => fn() },
-        { f: ({ avatarDecoration }) => avatarDecoration?.url },
-        { useAvatarSources: user => user?.id === "self" ? "my-local" : undefined, urlFor: (src, canAnimate) => src + (canAnimate ? "-animated" : "") }
-    );
-    assert.equal(hook({ user: { id: "self" }, canAnimate: true }).avatarDecorationSrc, "my-local-animated");
-    assert.equal(hook({ user: { id: "self" }, avatarDecorationOverride: { url: "preview" } }).avatarDecorationSrc, "preview");
-    assert.equal(hook({ user: { id: "self" }, avatarDecorationOverride: null }).avatarDecorationSrc, undefined);
-    assert.equal(hook({ user: { id: "other" } }).avatarDecorationSrc, "native");
+test("the avatar URL patch works with either memo shape and leaves explicit previews intact", () => {
+    const props = 'let{user:u,guildId:g,size:s,avatarDecorationOverride:o,onlyAnimateOnHoverOrFocus:v=!1}=e';
+    const native = ',[q,w]=[0,0],{canAnimate:a}=e,n={url:"native"},p=e.placeholder';
+    const oldMemo = ',r=R.useMemo(()=>null!=p&&""!==p?p:(0,Icons.f)({avatarDecoration:void 0!==o?o:n,canAnimate:a,size:s}),[p,o,n,a,s]);';
+    const changedMemo = ',r=R.useMemo(()=>{let resolved=o===void 0?n:o;return Icons.f(resolved)},[n,o]);';
+    for (const memo of [oldMemo, changedMemo]) {
+        const fixture = `function(e){${props}${native}${memo}return{avatarDecorationSrc:Edit.useUrl(u,a)??r,isAvatarDecorationAnimating:a}}`;
+        const patched = patchFixture(fixture, patches[0]);
+        assert.match(patched, /plugin\.useAvatarUrl\(u,o,a,Edit\.useUrl\(u,a\)\?\?r\)/);
+        let nativeHookCalls = 0;
+        const hook = new Function("R", "Icons", "Edit", "plugin", `return (${patched})`)(
+            { useMemo: fn => fn() },
+            { f: value => (value && "avatarDecoration" in value ? value.avatarDecoration : value)?.url },
+            { useUrl: () => { nativeHookCalls++; } },
+            { useAvatarUrl: (user, override, animate, nativeUrl) => user?.id === "self" && override === undefined
+                ? "my-local" + (animate ? "-animated" : "") : nativeUrl }
+        );
+        assert.equal(hook({ user: { id: "self" }, canAnimate: true }).avatarDecorationSrc, "my-local-animated");
+        assert.equal(hook({ user: { id: "self" }, avatarDecorationOverride: { url: "preview" } }).avatarDecorationSrc, "preview");
+        assert.equal(hook({ user: { id: "self" }, avatarDecorationOverride: null }).avatarDecorationSrc, undefined);
+        assert.equal(hook({ user: { id: "other" } }).avatarDecorationSrc, "native");
+        assert.equal(nativeHookCalls, 4);
+    }
 });
 
 test("patched account panel uses the static local art or falls back to native art", () => {
@@ -309,4 +320,53 @@ test("profile frames without thumbnails use their validated Discord CDN layers",
         { src: cdn + "/media/v1/collectibles-shop/" + skuId + "/top-art/static", anchor: "top", repeat: false, front: true },
         { src: cdn + "/media/v1/collectibles-shop/" + skuId + "/sides/static", anchor: "center", repeat: true, front: false }
     ]);
+});
+
+test("nameplates retain the native converter and cooperate with a wrapper around the memo", () => {
+    const patch = patches.find(p => p.find === ".collectibles?.nameplate)??");
+    const shape = 'R.useMemo(()=>{if(null!=u)return(0,Palette.convert)(m?.collectibles?.nameplate)??u.nameplate},[m,u])';
+    for (const result of [shape, `Edit.useNameplate(arguments[0]?.user?.id,${shape})`]) {
+        const fixture = `function(e){let{user:u,guildId:g}=e,m=e.member;return ${result}}`;
+        const dependencies = [];
+        const calls = [];
+        let local;
+        const render = new Function("R", "Palette", "Edit", "plugin", "return (" + patchFixture(fixture, patch) + ")")(
+            { useMemo: (fn, deps) => { dependencies.push(deps[0]); return fn(); } },
+            { convert: plate => plate && "formatted:" + plate },
+            { useNameplate: (_id, fallback) => { calls.push("EditUsers"); return fallback; } },
+            { useLocalNameplate: user => user?.id === "self" ? local : undefined }
+        );
+        const user = { id: "self", nameplate: "native" };
+        const member = { collectibles: { nameplate: "guild" } };
+        assert.equal(render({ user, member }), "formatted:guild");
+        local = "mine";
+        assert.equal(render({ user, member }), "formatted:mine");
+        assert.equal(render({ user: { id: "other", nameplate: "native" } }), "native");
+        local = undefined;
+        assert.equal(render({ user, member }), "formatted:guild");
+        assert.deepEqual(dependencies, [undefined, "mine", undefined, undefined]);
+        assert.equal(calls.length, result === shape ? 0 : 4);
+    }
+});
+
+test("profile selector overrides work with and without EditUsers' extra dependency", () => {
+    const patch = patches.find(p => p.find === "getPreviewPronouns(");
+    for (const tail of ["", ",[Edit.useProfileOverride(arguments[0])]"]) {
+        const fixture = `function h(u,g){return(0,R.select)([U.default,P.A],()=>null==u?null:make(u,g,[U.default,P.A])${tail})}`;
+        const order = [];
+        const build = new Function("R", "U", "P", "make", "Edit", "plugin", "return (" + patchFixture(fixture, patch) + ")")(
+            { select: (_stores, fn) => { order.push("selector"); return fn(); } },
+            { default: {} }, { A: {} },
+            userId => ({ userId, profileFrame: "native" }),
+            { useProfileOverride: () => { order.push("EditUsers"); } },
+            { useLocalDisplayProfile: (profile, userId) => {
+                order.push("Wardrobe");
+                return userId === "self" ? { ...profile, profileFrame: "local" } : profile;
+            } }
+        );
+        assert.equal(build("self", "guild").profileFrame, "local");
+        assert.deepEqual(order, tail ? ["EditUsers", "selector", "Wardrobe"] : ["selector", "Wardrobe"]);
+        assert.equal(build("other", "guild").profileFrame, "native");
+        assert.equal(build(null, "guild"), null);
+    }
 });
