@@ -5,18 +5,21 @@
 import * as DataStore from "@api/DataStore";
 import { React } from "@webpack/common";
 
+import { getPeerLooks, setAppearance, useAppearance, usePeerLook } from "./appearance";
+import type { Appearance } from "./appearance";
 import { isNativeWearable, NAMEPLATE, nativeEntry, PROFILE_EFFECT, PROFILE_FRAME } from "./assets";
 import type { NativeType, NativeWearable, Selection } from "./assets";
 import { recordRecent } from "./history";
 import { setLocalNameStyle } from "./nameStyles";
 import type { LocalNameStyle } from "./nameStyles";
-import { currentUserId, isEnabled, setSelection } from "./state";
+import { currentUserId, isEnabled, setSelection, urlFor } from "./state";
 
 export type Equipped = Partial<Record<NativeType, NativeWearable>>;
 export interface LocalLook {
     avatar?: Selection;
     equipped: Equipped;
     nameStyle?: LocalNameStyle;
+    appearance?: Appearance;
 }
 const keyFor = (id: string) => "localAvatarDecorations:wearables:v1:" + id;
 const subscribers = new Set<() => void>();
@@ -29,22 +32,23 @@ function publish(next?: typeof snapshot) {
     for (const listener of subscribers) listener();
 }
 
-function subscribe(listener: () => void) {
+export function subscribeWearables(listener: () => void) {
     subscribers.add(listener);
     return () => { subscribers.delete(listener); };
 }
 
 const empty = () => undefined;
 const noopSubscribe = () => () => {};
-const getOwnItems = () => isEnabled() && snapshot?.userId === currentUserId() ? snapshot?.items : undefined;
+export const getOwnItems = () => isEnabled() && snapshot?.userId === currentUserId() ? snapshot?.items : undefined;
 
 export function useEquipped(userId: string | undefined) {
     const own = !!userId && userId === currentUserId();
-    return React.useSyncExternalStore(own ? subscribe : noopSubscribe, own ? getOwnItems : empty);
+    return React.useSyncExternalStore(own ? subscribeWearables : noopSubscribe, own ? getOwnItems : empty);
 }
 
 export function useLocalNameplate(user?: { id?: string; } | null) {
-    return useEquipped(user?.id)?.[NAMEPLATE];
+    const own = useEquipped(user?.id);
+    return (usePeerLook(user?.id)?.equipped ?? own)?.[NAMEPLATE];
 }
 
 interface DisplayProfile {
@@ -53,27 +57,61 @@ interface DisplayProfile {
     profileEffect?: unknown;
 }
 
+const themedProfiles = new WeakSet<object>();
+
+export function hasLocalProfileTheme(profile?: object | null) {
+    return !!profile && themedProfiles.has(profile);
+}
+
 export function useLocalDisplayProfile<T extends DisplayProfile>(profile: T | null | undefined, userId?: string) {
-    const items = useEquipped(userId);
+    const id = profile?.userId ?? userId;
+    const own = useEquipped(id);
+    const local = useAppearance();
+    const peer = usePeerLook(id);
+    const items = peer?.equipped ?? own;
+    const colors = peer?.colors ?? (local?.userId === id ? local?.saved.colors : undefined);
+    const banner = peer?.banner ?? (local?.userId === id ? local?.banner : undefined);
     return React.useMemo(() => {
         const frame = items?.[PROFILE_FRAME];
         const effect = items?.[PROFILE_EFFECT];
-        if (!profile || (!frame && !effect)) return profile;
-        // The native renderer still needs the display model's methods. Keep the underlying stores untouched.
-        return Object.assign(Object.create(Object.getPrototypeOf(profile)), profile, {
-            profileFrame: frame ?? profile.profileFrame,
-            profileEffect: effect ?? profile.profileEffect
-        }) as T;
-    }, [profile, items]);
+        if (!profile || (!frame && !effect && !colors && !banner)) return profile;
+        // Shadow fields and methods on a copy. Do not edit the profile store or Nitro entitlement.
+        const descriptors = Object.getOwnPropertyDescriptors(profile) as PropertyDescriptorMap;
+        const patch = (key: string, value: unknown) => { descriptors[key] = { value, enumerable: true, configurable: true }; };
+        // Peer art is only resolved in its own profile, never through an unrelated user's Shop SKU.
+        const scope = (item: NativeWearable) => peer && id ? { ...item, skuId: "vc-lad/" + id + "/" + item.type + "/" + peer.revision } : item;
+        if (frame) patch("profileFrame", scope(frame));
+        if (effect) patch("profileEffect", scope(effect));
+        if (colors) {
+            patch("themeColors", colors);
+            patch("primaryColor", colors[0]);
+            patch("accentColor", colors[1]);
+        }
+        if (banner) {
+            patch("getBannerURL", ({ canAnimate }: { canAnimate: boolean; }) => urlFor(banner, canAnimate));
+            patch("hasPremiumCustomization", () => true);
+        }
+        const result = Object.create(Object.getPrototypeOf(profile), descriptors) as T;
+        if (colors) themedProfiles.add(result);
+        return result;
+    }, [profile, items, colors, banner, peer, id]);
 }
 
 export function getLocalProfileItem(skuId?: string) {
-    if (!skuId) return;
-    const items = getOwnItems();
-    const frame = items?.[PROFILE_FRAME];
-    if (frame?.skuId === skuId) return frame;
-    const effect = items?.[PROFILE_EFFECT];
-    if (effect?.skuId === skuId) return effect;
+    if (!skuId || !isEnabled()) return;
+    const find = (items?: Equipped) => {
+        const frame = items?.[PROFILE_FRAME];
+        if (frame?.skuId === skuId) return frame;
+        const effect = items?.[PROFILE_EFFECT];
+        if (effect?.skuId === skuId) return effect;
+    };
+    const scoped = /^vc-lad\/([0-9]{16,22})\/([13])\/([a-f0-9]{32})$/.exec(skuId);
+    if (scoped) {
+        const peer = getPeerLooks().get(scoped[1]);
+        if (peer?.revision === scoped[3]) return peer.equipped?.[scoped[2] === "1" ? PROFILE_EFFECT : PROFILE_FRAME];
+        return;
+    }
+    return find(getOwnItems());
 }
 
 export function clearLocalWearables() {
@@ -120,11 +158,12 @@ export function replaceLocalWearables(userId: string, items: Equipped) {
 
 export async function applyLocalLook(userId: string, look?: LocalLook) {
     if (!(await setSelection(userId, look?.avatar))) return false;
-    const [cosmetics, nameStyle] = await Promise.all([
+    const [cosmetics, nameStyle, appearance] = await Promise.all([
         replaceLocalWearables(userId, look?.equipped ?? {}),
-        setLocalNameStyle(userId, look?.nameStyle)
+        setLocalNameStyle(userId, look?.nameStyle),
+        setAppearance(userId, { avatar: look?.appearance?.avatar, banner: look?.appearance?.banner, colors: look?.appearance?.colors })
     ]);
-    return cosmetics && nameStyle;
+    return cosmetics && nameStyle && appearance;
 }
 
 function updateLocalWearables(userId: string, update: (old: Equipped) => Equipped) {

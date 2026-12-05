@@ -7,10 +7,10 @@ import type { IpcMainInvokeEvent } from "electron";
 import { Resolver } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
 
-import { MAX_IMAGE_BYTES } from "./assets";
+import { MAX_IMAGE_BYTES, parseGalleryDecoration } from "./assets";
 import { fetchPinnedHttp } from "./nativeHttp";
 import { relayProofFormat, relayProofHeader } from "./relayProof";
-import { RELAY_SNAPSHOT_BYTES, relayKey, relayOrigin } from "./relayProtocol";
+import { FULL_LOOK_JSON_BYTES, FULL_LOOK_SLOTS, FULL_SNAPSHOT_BYTES, RELAY_SNAPSHOT_BYTES, relayKey, relayOrigin } from "./relayProtocol";
 
 const discordOrigins = new Set(["https://discord.com", "https://canary.discord.com", "https://ptb.discord.com", "https://discordapp.com"]);
 
@@ -62,16 +62,18 @@ export async function requestHttpRelay(event: IpcMainInvokeEvent, input: RelayRe
 
     const { method, path, key, proof, type, body } = input;
     if (typeof path !== "string") throw new Error("Invalid relay route.");
-    const art = /^\/v1\/art\/[0-9]{16,22}\/[a-f0-9]{32}$/.test(path);
-    const get = method === "GET" && (path === "/v1/info" || path === "/v1/looks" || art);
-    const postBody = method === "POST" && (path === "/v1/me" || path === "/v1/auth/start");
+    const art = /^\/v1\/art\/[0-9]{16,22}\/[a-f0-9]{32}$/.test(path) ||
+        /^\/v2\/art\/[0-9]{16,22}\/[a-f0-9]{32}\/(?:decoration|avatar|banner)$/.test(path);
+    const get = method === "GET" && (path === "/v1/info" || path === "/v1/looks" || path === "/v2/looks" || art);
+    const postBody = method === "POST" && (path === "/v1/me" || path === "/v2/me" || path === "/v1/auth/start");
     const postEmpty = method === "POST" && (path === "/v1/me/clear" || /^\/v1\/me\/[a-f0-9]{32}$/.test(path) ||
         path === "/v1/auth/claim" || path === "/v1/auth/logout");
     if (!get && !postBody && !postEmpty) throw new Error("Invalid relay route.");
     if (postBody) {
-        const max = path === "/v1/auth/start" ? 512 : type === "application/json" ? 2048 : MAX_IMAGE_BYTES;
+        const max = path === "/v1/auth/start" ? 512 : path === "/v2/me" ? 4 + FULL_LOOK_JSON_BYTES + FULL_LOOK_SLOTS.length * MAX_IMAGE_BYTES
+            : type === "application/json" ? 2048 : MAX_IMAGE_BYTES;
         if (!(body instanceof ArrayBuffer) || !body.byteLength || body.byteLength > max ||
-            !(type === "application/json" || path === "/v1/me" && type === "application/octet-stream")) {
+            !(path !== "/v2/me" && type === "application/json" || (path === "/v1/me" || path === "/v2/me") && type === "application/octet-stream")) {
             throw new Error("Invalid relay payload.");
         }
     } else if (body !== undefined || type !== undefined) throw new Error("Unexpected relay payload.");
@@ -90,7 +92,23 @@ export async function requestHttpRelay(event: IpcMainInvokeEvent, input: RelayRe
     const response = destination !== input.origin
         ? await fetchPinnedHttp(destination + path, method, { ...headers, Host: host }, signal, body)
         : await fetch(destination + path, { method, body, redirect: "error", credentials: "omit", cache: "no-store", signal, headers });
-    const limit = art ? MAX_IMAGE_BYTES : RELAY_SNAPSHOT_BYTES;
+    const limit = art ? MAX_IMAGE_BYTES : path === "/v2/looks" ? FULL_SNAPSHOT_BYTES : RELAY_SNAPSHOT_BYTES;
+    return boundedResponse(response, limit);
+}
+
+export async function fetchGalleryImage(event: IpcMainInvokeEvent, address: string) {
+    const frame = event.senderFrame;
+    if (!frame || frame.parent || !discordOrigins.has(new URL(frame.url).origin)) throw new Error("Unexpected Discord frame.");
+    const selection = typeof address === "string" && parseGalleryDecoration(address);
+    if (!selection || address !== selection.url) throw new Error("Invalid gallery image.");
+    const response = await fetch(selection.url, {
+        signal: AbortSignal.timeout(8000), redirect: "error", credentials: "omit", referrerPolicy: "no-referrer"
+    });
+    if (!response.ok) throw new Error("Gallery image unavailable.");
+    return (await boundedResponse(response, MAX_IMAGE_BYTES)).body;
+}
+
+async function boundedResponse(response: Response, limit: number) {
     const reader = response.body?.getReader();
     const chunks: Uint8Array[] = [];
     let length = 0;

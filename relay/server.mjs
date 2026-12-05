@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 
 import { MAX_IMAGE_BYTES, readCustomDecoration } from "../src/userplugins/localAvatarDecorations/assets.ts";
 import { checkRelayAnimation } from "../src/userplugins/localAvatarDecorations/relayImages.ts";
-import { parseAssetLook, RELAY_LEASE_MS, RELAY_MEMBER_LIMIT, relayKey, relayRevision, relayUserId } from "../src/userplugins/localAvatarDecorations/relayProtocol.ts";
+import { FULL_LOOK_JSON_BYTES, FULL_LOOK_SLOTS, unpackLook, parseAssetLook, RELAY_LEASE_MS, RELAY_MEMBER_LIMIT, relayKey, relayRevision, relayUserId } from "../src/userplugins/localAvatarDecorations/relayProtocol.ts";
 
 import { relayPublicKey } from "../src/userplugins/localAvatarDecorations/relayProof.ts";
 
@@ -114,8 +114,10 @@ export function createRelay(members, { now = Date.now, leaseMs = RELAY_LEASE_MS,
                 res.setHeader("Vary", "Origin");
             }
             const callback = path === DISCORD_CALLBACK || path?.startsWith(DISCORD_CALLBACK + "?");
-            const mutation = path === "/v1/me" || path === "/v1/me/clear" || /^\/v1\/me\/[a-f0-9]{32}$/.test(path);
-            const known = path === "/v1/info" || path === "/v1/looks" || mutation ||
+            const fullUpload = path === "/v2/me";
+            const fullArt = /^\/v2\/art\/[0-9]{16,22}\/[a-f0-9]{32}\/(?:decoration|avatar|banner)$/.test(path);
+            const mutation = fullUpload || path === "/v1/me" || path === "/v1/me/clear" || /^\/v1\/me\/[a-f0-9]{32}$/.test(path);
+            const known = path === "/v1/info" || path === "/v1/looks" || path === "/v2/looks" || fullArt || mutation ||
                 oauth && (callback || path === "/v1/auth/start" || path === "/v1/auth/claim" || path === "/v1/auth/logout") ||
                 /^\/v1\/art\/[0-9]{16,22}\/[a-f0-9]{32}$/.test(path);
             if (!known) throw new HttpError(404);
@@ -134,9 +136,9 @@ export function createRelay(members, { now = Date.now, leaseMs = RELAY_LEASE_MS,
                 res.setHeader("Allow", "GET, POST, OPTIONS");
                 throw new HttpError(405);
             }
-            if (req.method === "GET" || path !== "/v1/me" && path !== "/v1/auth/start") requireEmptyBody(req);
+            if (req.method === "GET" || !fullUpload && path !== "/v1/me" && path !== "/v1/auth/start") requireEmptyBody(req);
             const key = req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.slice(7) : "";
-            if (path === "/v1/info" && req.method === "GET") return json(res, 200, { mode: oauth ? "discord" : "key", writes: "post", proofEpoch: proof?.epoch });
+            if (path === "/v1/info" && req.method === "GET") return json(res, 200, { mode: oauth ? "discord" : "key", writes: "post", fullLook: 2, proofEpoch: proof?.epoch });
             if (oauth && callback && req.method === "GET") {
                 if (!rateOK("oauth-callback", 36)) throw new HttpError(429);
                 const params = new URLSearchParams(path.slice(DISCORD_CALLBACK.length + 1));
@@ -187,14 +189,16 @@ export function createRelay(members, { now = Date.now, leaseMs = RELAY_LEASE_MS,
                 const verifier = oauth.sessionProof(id);
                 signedDigest = verifier && proof.check(req.headers["x-relay-proof"], verifier, key, req.method, path);
                 if (!signedDigest) return json(res, 428, { proofEpoch: proof.epoch });
-                if (path !== "/v1/me" && signedDigest !== emptyDigest) throw new HttpError(400);
+                if (!fullUpload && path !== "/v1/me" && signedDigest !== emptyDigest) throw new HttpError(400);
             }
             expire();
 
-            if (path === "/v1/looks" && req.method === "GET") {
-                return json(res, 200, { userId: id, looks: [...looks].map(([userId, entry]) => ({
-                    userId, revision: entry.revision, look: entry.look
-                })) });
+            if ((path === "/v1/looks" || path === "/v2/looks") && req.method === "GET") {
+                const full = path === "/v2/looks";
+                return json(res, 200, { userId: id, looks: [...looks].flatMap(([userId, entry]) => {
+                    const look = full ? entry.full ?? { decoration: entry.look } : entry.look;
+                    return look ? [{ userId, revision: entry.revision, look }] : [];
+                }) });
             }
             if (oauth && path === "/v1/auth/logout" && req.method === "POST") {
                 if (await oauth.revoke(id, digest)) {
@@ -208,15 +212,31 @@ export function createRelay(members, { now = Date.now, leaseMs = RELAY_LEASE_MS,
                 looks.delete(id);
                 return json(res, 204);
             }
-            if (path === "/v1/me" && req.method === "POST") {
+            if ((fullUpload || path === "/v1/me") && req.method === "POST") {
                 if (!rateOK("upload:" + id, 14) || pendingUploads >= 8) throw new HttpError(429);
                 const ticket = {};
                 queues.set(id, ticket);
                 pendingUploads++;
                 try {
                     const content = req.headers["content-type"];
-                    let look, art, mime;
-                    if (content === "application/json") {
+                    let look, art, mime, full, artwork;
+                    if (fullUpload) {
+                        if (content !== "application/octet-stream") throw new HttpError(415);
+                        const bytes = await bodyBytes(req, 4 + FULL_LOOK_JSON_BYTES + FULL_LOOK_SLOTS.length * MAX_IMAGE_BYTES);
+                        if (signedDigest && bodyDigest(bytes) !== signedDigest) throw new HttpError(400);
+                        const unpacked = unpackLook(bytes, MAX_IMAGE_BYTES);
+                        if (!unpacked) throw new HttpError(400);
+                        full = unpacked.look;
+                        look = full.decoration;
+                        artwork = {};
+                        for (const [slot, data] of Object.entries(unpacked.files)) {
+                            try {
+                                const { image } = await readCustomDecoration(new Blob([data]));
+                                checkRelayAnimation(data);
+                                artwork[slot] = { data: Buffer.from(data), mime: image.type };
+                            } catch { throw new HttpError(422); }
+                        }
+                    } else if (content === "application/json") {
                         const bytes = await bodyBytes(req, 2048);
                         if (signedDigest && bodyDigest(bytes) !== signedDigest) throw new HttpError(400);
                         try { look = parseAssetLook(JSON.parse(bytes.toString("utf8"))); } catch { }
@@ -238,7 +258,7 @@ export function createRelay(members, { now = Date.now, leaseMs = RELAY_LEASE_MS,
                     expire();
                     if (!looks.has(id) && looks.size >= RELAY_MEMBER_LIMIT) throw new HttpError(429);
                     const revision = randomBytes(16).toString("hex");
-                    looks.set(id, { revision, look, art, mime, expires: now() + leaseMs });
+                    looks.set(id, { revision, look, art, mime, full, artwork, expires: now() + leaseMs });
                     return json(res, 200, { revision });
                 } finally {
                     if (queues.get(id) === ticket) queues.delete(id);
@@ -251,14 +271,16 @@ export function createRelay(members, { now = Date.now, leaseMs = RELAY_LEASE_MS,
                 entry.expires = time + leaseMs;
                 return json(res, 204);
             }
-            if (path.startsWith("/v1/art/") && req.method === "GET") {
-                const [, , , owner, revision] = path.split("/");
+            if ((fullArt || path.startsWith("/v1/art/")) && req.method === "GET") {
+                const [, , , owner, revision, slot = "decoration"] = path.split("/");
                 const entry = looks.get(owner);
-                if (!relayRevision.test(revision) || entry?.revision !== revision || !entry.art) throw new HttpError(404);
+                if (!relayRevision.test(revision) || entry?.revision !== revision) throw new HttpError(404);
+                const image = entry.artwork?.[slot] ?? (slot === "decoration" && entry.art ? { data: entry.art, mime: entry.mime } : undefined);
+                if (!image) throw new HttpError(404);
                 return res.writeHead(200, {
-                    ...noCache, "Content-Type": entry.mime, "Content-Length": entry.art.length,
+                    ...noCache, "Content-Type": image.mime, "Content-Length": image.data.length,
                     "Content-Security-Policy": "default-src 'none'; sandbox", "Cross-Origin-Resource-Policy": "cross-origin"
-                }).end(entry.art);
+                }).end(image.data);
             }
             throw new HttpError(405);
         } catch (error) {

@@ -84,7 +84,44 @@ export const patches = [
         replacement: {
             // Keep Discord's explicit editor previews and accessibility setting in control.
             match: /(\breturn )(\i\|\|\i)\?(void 0!==(\i)\?null===\4&&null!=\i\?(\i)\?\.displayNameStyles:\4:\i\?\.displayNameStyles\?\?\5\?\.displayNameStyles):null/,
-            replace: "let vcLocalNameStyle=$self.useLocalNameStyle($5?.id);$1$2?void 0===$4&&vcLocalNameStyle?vcLocalNameStyle:$3:null"
+            replace: "let vcLocalNameStyle=$self.useRenderedNameStyle($5?.id);$1$2?void 0===$4&&vcLocalNameStyle?vcLocalNameStyle:$3:null"
+        }
+    },
+    {
+        find: /avatarOverride:\i\}=.{0,50}?shouldAnimate:/,
+        replacement: {
+            // Wrap the completed URL memo, not its callback. Keep pending avatar previews separate.
+            match: /(?<={user:(\i),[^{}]{0,192}avatarOverride:\i[^{}]{0,90}\}=\i,[\s\S]{0,1250}?avatarSrc:)(?=[^;]{1,380}?\((\i),\i,\1,\{canAnimate:)([^;]{1,570}?)(?=,isAvatarAnimating:(\i))/,
+            replace: "$self.useProfileAvatar($1,$2,$4,$3)"
+        }
+    },
+    {
+        find: "getUserAvatarURL:",
+        replacement: {
+            match: /\breturn ((?:\i\.\i\(\i,)?\i\((\i),(\i)(?:,\i)+\)\)?\?\?\i\(\2\.id,\2\.discriminator,[^;{}]{1,100}\))(?=\})/,
+            replace: "return $self.getProfileAvatar($2,$3,$1)"
+        }
+    },
+    {
+        find: "#{intl::USER_PROFILE_ACCOUNT_POPOUT_BUTTON_A11Y_LABEL}",
+        replacement: {
+            match: /(\i),\{(size:\i\.\i\.SIZE_32),src:(\i)\.getAvatarURL(?=\([^()]{1,80}\),avatarDecoration:)/,
+            replace: "$self.AccountProfileAvatar,{Component:$1,user:$3,$2,src:$3.getAvatarURL"
+        }
+    },
+    {
+        find: '"SHOULD_LOAD"',
+        replacement: {
+            match: /(?:\i\.\i\(\i,\i,\(\)=>)?(\i)\?\.getPreviewBanner\((\i),(\i),\i\)\)?(?=,\[)/,
+            replace: "$self.useProfileBanner($1,$2,$3,$&)"
+        }
+    },
+    {
+        find: /\?\.canEditThemes&&!\i\)return\{theme:\i,primaryColor:null,secondaryColor:null\}/,
+        replacement: {
+            // Let the renderer use a local palette without unlocking native Nitro editing.
+            match: /!(\i)\?\.canEditThemes&&!\i(?=\)return\{theme:\i,primaryColor:null,secondaryColor:null\})/,
+            replace: "$&&&!$self.hasLocalProfileTheme($1)"
         }
     }
 ];

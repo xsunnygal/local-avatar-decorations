@@ -1,6 +1,6 @@
 # LocalAvatarDecorations
 
-A Vencord user plugin that displays Shop cosmetics for your own account on this device. It doesn't update your Discord profile, claim a Shop item, or send messages. Sharing an avatar decoration is optional and disabled by default. Your local choices persist across restarts and are kept separately for each signed-in account.
+A Vencord user plugin that displays Shop cosmetics for your own account on this device. It doesn't update your Discord profile, claim a Shop item, or send messages. Sharing your applied look is optional and disabled by default. Your local choices persist across restarts and are kept separately for each signed-in account.
 
 ## Quick install on Vesktop
 
@@ -24,6 +24,7 @@ Use the resulting `dist` folder in Vesktop as described above. The release build
 ## Use it
 
 - **Local Wardrobe.** In **Edit Profile**, click the shirt icon beside the **Main Profile** selector. You can also use **Vencord Toolbox → Open Local Wardrobe** or the plugin settings. The **Avatar** section has a searchable grid for avatar decorations, profile frames, nameplates, and profile effects. Select an item to preview it, then choose **Apply**. Select **None** in a category and apply to restore its Discord appearance. The **Reset all** trash icon clears all local overrides, and **Undo** restores the look while the Wardrobe is open.
+- **Nitro-style profiles.** Open **Local Wardrobe → Avatar → Profile appearance**. Upload a profile avatar or banner, or pick Primary and Accent colors and choose **Apply colors**. PNG, APNG, and GIF keep their original animation when supported. JPG is converted to PNG. Profile uploads use the same 2 MiB and 1024 × 1024 limits as custom decorations. This recreates the appearance, not every Nitro upload or editing feature.
 - **Decor presets.** Search Decor’s public collections, select a frame to preview it on your avatar, then apply it or star it. The public collections appear below favorites and recent choices in the same grid. Browsing public presets does not require a Decor login. This does not read your private Decor library or update what you wear on Decor.
 - **External gallery.** Under **Avatar → Import**, open [the decoration gallery](https://discord-decoration.art/discord_avatar_decoration/). Right-click a decoration and copy its image address, then paste that address into the Wardrobe. The plugin references one public image at a time and does not import the whole site. The first link may trigger Vencord’s image-host permission dialog. If you choose Allow, fully restart Vesktop and paste the link again.
 - **Display Name Style.** Open **Display Name** to pick a native Discord font, solid color or gradient, and effects such as Neon, Prism, or Glow. Hover over a font or effect to preview it, then select it. **Apply** changes how your name is drawn on this device. It doesn't rename your account and respects Discord's Display Name Styles accessibility setting.
@@ -53,7 +54,9 @@ The display hooks matched cached Discord JavaScript, and the Shop patch matched 
 
 ## Optional Decoration Sync
 
-Everyone connected to the same relay can see each other's shared avatar decorations anywhere in Discord, including DMs. The plugin never changes a Discord account. Sync supports Discord and public Decor avatar decorations and imported PNG, APNG, and GIF files. Other cosmetics and external gallery links stay local. Save a gallery image and import it as a supported file to share it.
+People on the same relay see each other's applied wardrobe looks, including in DMs. The relay shares avatars, banners, profile gradients, avatar decorations, profile frames, nameplates, profile effects, and display-name styles. It does not share favorites, history, unused items, or settings, and it never changes a Discord account.
+
+Full-look sync needs the updated relay and plugin on both ends. Older clients and relays still handle avatar decorations. When upgrading an existing relay, replace the source files and restart it with your existing configuration and sessions file. Leave the address, port, and Discord application settings unchanged. A shared gallery link is downloaded in Vesktop and sent as validated image bytes. If a link is unavailable, you can import the file instead.
 
 ### Reuse an existing HTTPS forwarder
 
@@ -109,7 +112,7 @@ Copy and extract the **whole ZIP** to your server. It needs Node.js 22.18 or new
    node --env-file=./relay.env relay/server.mjs
    ```
 
-Public mode doesn't use `members.json`. If you're upgrading from the old relay, stop the old process and start this command instead. A friend doesn't need to be enrolled. Each friend verifies their own Discord account once per relay session. Relay sessions last up to 30 days and survive server restarts. Explicitly disconnecting revokes your session when the relay is reachable. A fresh verification replaces that account's previous session on the same relay. A maximum of 32 accounts can share decorations at once. The optional `RELAY_PORT` changes the listening port and `RELAY_SESSIONS` changes the session-file path. Update the server and clients together for this release. The sync API uses GET to read and POST to set, renew, or clear a decoration.
+Public mode doesn't use `members.json`. If you're upgrading from the old relay, stop the old process and start this command instead. A friend doesn't need to be enrolled. Each friend verifies their own Discord account once per relay session. Relay sessions last up to 30 days and survive server restarts. Explicitly disconnecting revokes your session when the relay is reachable. A fresh verification replaces that account's previous session on the same relay. A maximum of 32 accounts can share looks at once. The optional `RELAY_PORT` changes the listening port and `RELAY_SESSIONS` changes the session-file path. Update the server and clients together for this release. The sync API uses GET to read and POST to set, renew, or clear a look.
 
 ### Listen directly on a custom port
 
@@ -128,7 +131,7 @@ Set `RELAY_PUBLIC_URL` to the matching public HTTPS address, such as `https://de
 
 1. Fully restart Vesktop, then open **Settings → Vencord → Plugins → LocalAvatarDecorations → Decoration Sync**.
 2. Enter the relay's address and select **Connect**. Include `http://` when using plain HTTP. If Vencord asks to allow connections to that host, approve only the host you expect, then fully quit and restart Vesktop. The address is remembered.
-3. Click **Verify with Discord** and authorize in your browser using the same account as Vesktop. Return to Vesktop. Anyone connected to that relay can see your current avatar decoration. Use **Wear** or **None** normally and the change will sync automatically. Turn off **Share my avatar decoration** to stay connected without sharing.
+3. Click **Verify with Discord** and authorize in your browser using the same account as Vesktop. Return to Vesktop. Anyone connected to that relay can see your current wardrobe look. Use **Wear** or **None** normally and the change will sync automatically. Turn off **Share my look** to stay connected without sharing.
 
 ### Private key mode
 
@@ -143,6 +146,6 @@ Private clients see the key field after selecting **Connect**. The `issue` comma
 
 ### Data and limits
 
-The relay has no analytics or per-request logs. It stores one current decoration per sharing member in memory. An offline publisher's decoration expires after 60 seconds without renewal, and a server restart clears all published looks. Public mode holds Discord IDs, hashed relay session identifiers, and their expiration dates on disk. HTTP mode also stores client public signing keys. It asks Discord for the `identify` scope only and doesn't retain Discord access or refresh tokens. The server rejects unsupported HTTP methods, unexpected decoration fields, and compressed request bodies. File uploads are limited to 2 MiB, 1024 × 1024 pixels, and a bounded animation budget. The relay never fetches a user-provided artwork URL. The host can see the data shared with it, so connect only to a relay you trust.
+The relay has no analytics or per-request logs. It stores one current look per sharing member in memory. An offline publisher's look expires after 60 seconds without renewal, and a server restart clears all published looks. Public mode holds Discord IDs, hashed relay session identifiers, and their expiration dates on disk. HTTP mode also stores client public signing keys. It asks Discord for the `identify` scope only and doesn't retain Discord access or refresh tokens. The server rejects unsupported HTTP methods, unexpected look fields, and compressed request bodies. Each image is limited to 2 MiB, 1024 × 1024 pixels, and a bounded animation budget. The relay never fetches a user-provided artwork URL. The host can see the data shared with it, so connect only to a relay you trust.
 
 License: GPL-3.0-or-later.

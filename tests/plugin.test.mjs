@@ -296,13 +296,13 @@ test("profile editor gets a wardrobe action without replacing its selector or co
 });
 
 test("display-name style override preserves explicit previews and accessibility setting", () => {
-    const patch = patches.find(patch => patch.replacement.replace?.includes("useLocalNameStyle"));
+    const patch = patches.find(patch => patch.replacement.replace?.includes("useRenderedNameStyle"));
     const fixture = `function(e){let{user:u,guildMember:g,enabled:c,pending:n,guildId:t}=e,d=!1;return c||d?void 0!==n?null===n&&null!=t?u?.displayNameStyles:n:g?.displayNameStyles??u?.displayNameStyles:null}`;
     const patched = patchFixture(fixture, patch);
     const local = { fontId: 14, effectId: 2, colors: [1, 2] };
     const live = { fontId: 3, effectId: 1, colors: [] };
     const user = { id: "self", displayNameStyles: live };
-    const render = new Function("plugin", `return (${patched})`)({ useLocalNameStyle: id => id === "self" ? local : undefined });
+    const render = new Function("plugin", `return (${patched})`)({ useRenderedNameStyle: id => id === "self" ? local : undefined });
     assert.equal(render({ user, enabled: true }), local);
     assert.equal(render({ user, enabled: true, pending: live }), live);
     assert.equal(render({ user, enabled: true, pending: null }), null);
@@ -369,4 +369,37 @@ test("profile selector overrides work with and without EditUsers' extra dependen
         assert.equal(build("other", "guild").profileFrame, "native");
         assert.equal(build(null, "guild"), null);
     }
+});
+
+test("avatar picture and banner patches preserve Discord previews and animation flags", () => {
+    const avatar = patches.find(patch => patch.replacement.replace?.includes("useProfileAvatar"));
+    const banner = patches.find(patch => patch.replacement.replace?.includes("useProfileBanner"));
+    const avatarFixture = `function(o){let{user:u,guildId:g,avatarOverride:x}=o,{shouldAnimate:a}=o,p=x,m=null;return{avatarSrc:R.useMemo(()=>(0,I.get)(p,m,u,{canAnimate:a,size:128}),[p,m,u,a]),isAvatarAnimating:a}}`;
+    const bannerFixture = `function(o){let{displayProfile:p,pendingBanner:b,canAnimate:a}=o,s=480,d=p?.getPreviewBanner(b,a,s),[n]=[1];return d}`;
+    const renderAvatar = new Function("R", "I", "plugin", "return (" + patchFixture(avatarFixture, avatar) + ")")(
+        { useMemo: fn => fn() }, { get: pending => pending ?? "native" },
+        { useProfileAvatar: (_user, pending, animated, fallback) => pending === undefined ? animated ? "animated-avatar" : "static-avatar" : fallback }
+    );
+    const renderBanner = new Function("plugin", "return (" + patchFixture(bannerFixture, banner) + ")")({
+        useProfileBanner: (_profile, pending, animated, fallback) => pending === undefined ? animated ? "animated-banner" : "static-banner" : fallback
+    });
+    assert.equal(renderAvatar({ user: {}, shouldAnimate: true }).avatarSrc, "animated-avatar");
+    assert.equal(renderAvatar({ user: {}, shouldAnimate: false }).avatarSrc, "static-avatar");
+    assert.equal(renderAvatar({ user: {}, avatarOverride: "preview" }).avatarSrc, "preview");
+    const displayProfile = { getPreviewBanner: value => value };
+    assert.equal(renderBanner({ displayProfile, canAnimate: true }), "animated-banner");
+    assert.equal(renderBanner({ displayProfile, canAnimate: false }), "static-banner");
+    assert.equal(renderBanner({ displayProfile, pendingBanner: null }), null);
+});
+
+test("the rendering-only profile theme guard accepts local colors without changing native entitlement", () => {
+    const patch = patches.find(patch => patch.replacement.replace?.includes("hasLocalProfileTheme"));
+    const fixture = `function(p,f){let t="dark";if(!p?.canEditThemes&&!f)return{theme:t,primaryColor:null,secondaryColor:null};return p.getPreviewThemeColors()}`;
+    const render = new Function("plugin", "return (" + patchFixture(fixture, patch) + ")")({
+        hasLocalProfileTheme: profile => profile?.local === true
+    });
+    const native = { canEditThemes: false, getPreviewThemeColors: () => [2, 3] };
+    assert.deepEqual(render(native), { theme: "dark", primaryColor: null, secondaryColor: null });
+    assert.deepEqual(render({ ...native, local: true }), [2, 3]);
+    assert.deepEqual(render({ ...native, canEditThemes: true }), [2, 3]);
 });

@@ -24,6 +24,8 @@ registerHooks({
             "./relayProtocol": new URL("../src/userplugins/localAvatarDecorations/relayProtocol.ts", import.meta.url).href,
             "./relayImages": new URL("../src/userplugins/localAvatarDecorations/relayImages.ts", import.meta.url).href,
             "./history": new URL("../src/userplugins/localAvatarDecorations/history.ts", import.meta.url).href,
+            "./appearance": new URL("../src/userplugins/localAvatarDecorations/appearance.ts", import.meta.url).href,
+            "./wearables": new URL("../src/userplugins/localAvatarDecorations/wearables.ts", import.meta.url).href,
             "./nameStyles": new URL("../src/userplugins/localAvatarDecorations/nameStyles.ts", import.meta.url).href
         };
         return next(replacements[specifier] ?? specifier, context);
@@ -386,6 +388,104 @@ test("sync is opt-in and connects local avatars to an authenticated relay", asyn
     assert.match(state.useAccountUrl({ id: ownId }), /^data:image\/png/);
 });
 
+test("full looks publish and render all cosmetics, then clear without touching Discord", async t => {
+    const { createRelay, digestKey } = await import("../relay/server.mjs");
+    const { relayFetch } = await import("./relay-wire.mjs");
+    const { packLook, parseFullLook } = await import("../src/userplugins/localAvatarDecorations/relayProtocol.ts");
+    const sync = await import("../src/userplugins/localAvatarDecorations/relayClient.ts");
+    const media = await import("../src/userplugins/localAvatarDecorations/appearance.ts");
+    const wearables = await import("../src/userplugins/localAvatarDecorations/wearables.ts");
+    const names = await import("../src/userplugins/localAvatarDecorations/nameStyles.ts");
+    const ownId = "1220513974750806200", peerId = "1220513974750806201";
+    const ownKey = ownId + "." + "a".repeat(64), peerKey = peerId + "." + "b".repeat(64);
+    const origin = "http://127.0.0.1:8787";
+    const server = createRelay({ [ownId]: digestKey(ownKey), [peerId]: digestKey(peerKey) });
+    const send = relayFetch(server);
+    const original = { fetch, IS_WEB: globalThis.IS_WEB, document: globalThis.document, createImageBitmap: globalThis.createImageBitmap };
+    globalThis.IS_WEB = true;
+    globalThis.fetch = send;
+    globalThis.createImageBitmap = async () => ({ width: 1, height: 1, close() {} });
+    globalThis.document = { createElement: () => ({ getContext: () => ({ drawImage() {} }),
+        toDataURL: () => "data:image/png;base64," + png.toString("base64") }) };
+    t.after(() => {
+        sync.clearRelaySession();
+        media.clearAppearance();
+        names.clearLocalNameStyle();
+        wearables.clearLocalWearables();
+        state.stop();
+        server.emit("close");
+        Object.assign(globalThis, original);
+    });
+    const until = async predicate => {
+        for (let i = 0; i < 80; i++) {
+            if (await predicate()) return;
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        assert.fail("Timed out waiting for whole-look sync.");
+    };
+    const effect = { type: 1, skuId: "1220513974750806111", effects: [
+        { src: "https://cdn.discordapp.com/assets/profile_effects/test.png", width: 320, height: 320, duration: 2000, position: { x: 0, y: 1 } }
+    ] };
+    const nameplate = { type: 2, skuId: "1220513974750806112", asset: "nameplates/example", palette: "pink" };
+    const frame = { type: 3, skuId: "1220513974750806113", innerWidth: 340,
+        layers: [{ id: "art_01", anchor: "top", order: "front", type: "staple" }] };
+    const style = { fontId: 8, effectId: 2, colors: [0xffffff, 0xab00ef] };
+    const colors = [0x5865f2, 0xeb459e];
+    const gif = new Blob([Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64")]);
+    const files = { avatar: gif, banner: gif, decoration: new Blob([png]) };
+    const look = parseFullLook({ avatar: true, banner: true, decoration: { kind: "file" }, colors, nameStyle: style,
+        equipped: { 1: effect, 2: nameplate, 3: frame } });
+    const peerHeaders = { Authorization: "Bearer " + peerKey };
+    assert.equal((await send(origin + "/v2/me", {
+        method: "POST", headers: { ...peerHeaders, "Content-Type": "application/octet-stream" }, body: packLook(look, files)
+    })).status, 200);
+
+    userId = ownId;
+    state.start();
+    await Promise.all([state.loadCurrent(), media.loadAppearance(), wearables.loadLocalWearables(), names.loadLocalNameStyle()]);
+    await sync.connectRelay(origin, ownKey);
+    await until(() => !!media.useProfileImage(peerId, "banner", true) && !!state.useAvatarSources({ id: peerId }));
+    assert.match(media.useProfileImage(peerId, "avatar", true), /^data:image\/gif/);
+    assert.match(media.useProfileImage(peerId, "avatar", false), /^data:image\/png/);
+    assert.match(media.useProfileImage(peerId, "banner", true), /^data:image\/gif/);
+    assert.deepEqual(names.useRenderedNameStyle(peerId), style);
+    assert.equal(wearables.useLocalNameplate({ id: peerId }).palette, "pink");
+    class NativeProfile {
+        get primaryColor() { return this.themeColors?.[0]; }
+        getBannerURL() { return "native-banner"; }
+    }
+    const originalProfile = Object.assign(new NativeProfile(), { userId: peerId });
+    const rendered = wearables.useLocalDisplayProfile(originalProfile, peerId);
+    assert.deepEqual(rendered.themeColors, colors);
+    assert.equal(rendered.primaryColor, colors[0]);
+    assert.match(rendered.getBannerURL({ canAnimate: false }), /^data:image\/png/);
+    assert.equal(originalProfile.getBannerURL(), "native-banner");
+    assert.equal(wearables.getLocalProfileItem(effect.skuId), undefined);
+    assert.equal(wearables.getLocalProfileItem(rendered.profileEffect.skuId).effects[0].src, effect.effects[0].src);
+    assert.equal(wearables.getLocalProfileItem(rendered.profileFrame.skuId).skuId, frame.skuId);
+
+    await sync.changeRelaySharing(true);
+    await media.setAppearance(ownId, { avatar: gif, banner: gif, colors });
+    await names.setLocalNameStyle(ownId, style);
+    await Promise.all([effect, nameplate, frame].map(item => wearables.setLocalWearable(ownId, item.type, item)));
+    await state.setSelection(ownId, { version: 1, kind: "local", filename: "shared.png", image: files.decoration });
+    const snapshot = () => send(origin + "/v2/looks", { headers: peerHeaders }).then(r => r.json());
+    const ownLook = async () => (await snapshot()).looks.find(x => x.userId === ownId)?.look;
+    await until(async () => !!(await ownLook())?.decoration);
+    assert.deepEqual(await ownLook(), look);
+    await sync.changeRelaySharing(false);
+    assert.equal(await ownLook(), undefined);
+    assert.match(media.getProfileAvatar({ id: ownId }, true), /^data:image\/gif/);
+    await media.setAppearance(ownId, { avatar: undefined });
+    assert.equal(media.getProfileAvatar({ id: ownId }, true, "native-avatar"), "native-avatar");
+    assert.match(media.useProfileImage(ownId, "banner", false), /^data:image\/png/);
+    await wearables.applyLocalLook(ownId);
+    assert.equal(media.useProfileImage(ownId, "banner", false), undefined);
+    await sync.disconnectRelay();
+    assert.equal(media.useProfileImage(peerId, "banner", false), undefined);
+    assert.equal(names.useRenderedNameStyle(peerId), undefined);
+});
+
 for (const httpsProxy of [false, true]) {
     test(httpsProxy ? "Vesktop signs behind a public HTTPS proxy and syncs to its HTTP upstream"
         : "the public relay connects and shares the current avatar after one verified Discord sign-in", async t => {
@@ -468,6 +568,7 @@ test("the approved Vesktop bridge syncs a signed plain HTTP look without exposin
     const { createRelay } = await import("../relay/server.mjs");
     const { createDiscordAuth } = await import("../relay/oauth.mjs");
     const { relayFetch } = await import("./relay-wire.mjs");
+    const media = await import("../src/userplugins/localAvatarDecorations/appearance.ts");
     const sync = await import("../src/userplugins/localAvatarDecorations/relayClient.ts");
     const origin = "http://203.0.113.10:8443";
     const ownId = "1220513974750806133";
@@ -507,6 +608,7 @@ test("the approved Vesktop bridge syncs a signed plain HTTP look without exposin
     };
     t.after(() => {
         sync.clearRelaySession();
+        media.clearAppearance();
         state.stop();
         server.emit("close");
         globalThis.testNativeSettings = previousSettings;
@@ -517,13 +619,15 @@ test("the approved Vesktop bridge syncs a signed plain HTTP look without exposin
 
     await assert.rejects(requestHttpRelay(bridgeEvent, { origin, method: "GET", path: "//example.com" }), /Invalid relay route/);
     await assert.rejects(requestHttpRelay(bridgeEvent, { origin: "http://127.0.0.1:8123", method: "GET", path: "/v1/info" }), /not approved/);
-    await assert.rejects(requestHttpRelay(bridgeEvent, { origin, method: "GET", path: "/v1/looks", key: ownId + "." + "a".repeat(64) }), /signed credential/);
+    await assert.rejects(requestHttpRelay(bridgeEvent, { origin, method: "GET", path: "/v2/looks", key: ownId + "." + "a".repeat(64) }), /signed credential/);
     await assert.rejects(requestHttpRelay({ senderFrame: { url: "https://evil.example/", parent: null } },
         { origin, method: "GET", path: "/v1/info" }), /Unexpected Discord frame/);
 
     userId = ownId;
     state.start();
     await state.loadCurrent();
+    await media.loadAppearance();
+    await media.setAppearance(ownId, { banner: new Blob([png]), colors: [0x345678, 0xabcdef] });
     await state.setSelection(ownId, { version: 1, kind: "local", filename: "shared.png", image: new Blob([png]) });
     assert.equal(await sync.inspectRelay(origin), "discord");
     const pair = await sync.beginRelayVerification(origin);
@@ -534,10 +638,10 @@ test("the approved Vesktop bridge syncs a signed plain HTTP look without exposin
         state: new URL(pair.authorizeUrl).searchParams.get("state") });
     assert.equal((await relayFetch(server)(origin + "/oauth/discord/callback?" + query)).status, 200);
     assert.equal(await sync.claimRelayVerification(pair, new AbortController().signal), true);
-    for (let i = 0; i < 80 && !posted.some(row => row.path === "/v1/me" && row.status === 200 && row.signed); i++) {
+    for (let i = 0; i < 80 && !posted.some(row => row.path === "/v2/me" && row.status === 200 && row.signed); i++) {
         await new Promise(resolve => setTimeout(resolve, 20));
     }
-    assert.ok(posted.some(row => row.path === "/v1/me" && row.status === 200 && row.signed));
+    assert.ok(posted.some(row => row.path === "/v2/me" && row.status === 200 && row.signed));
     server.emit("close");
     server = createRelay({}, { oauth });
     await sync.disconnectRelay();

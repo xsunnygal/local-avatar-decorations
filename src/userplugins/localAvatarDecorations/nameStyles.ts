@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { usePeerLook } from "./appearance";
 import * as DataStore from "@api/DataStore";
 import { React } from "@webpack/common";
 
@@ -70,18 +71,23 @@ function publish(next?: typeof snapshot) {
     for (const listener of subscribers) listener();
 }
 
-function subscribe(listener: () => void) {
+export function subscribeNameStyle(listener: () => void) {
     subscribers.add(listener);
     return () => { subscribers.delete(listener); };
 }
 
 const empty = () => undefined;
 const noopSubscribe = () => () => {};
-const ownStyle = () => isEnabled() && snapshot?.userId === currentUserId() ? snapshot?.style : undefined;
+export const getOwnStyle = () => isEnabled() && snapshot?.userId === currentUserId() ? snapshot?.style : undefined;
 
 export function useLocalNameStyle(userId?: string) {
     const own = !!userId && userId === currentUserId();
-    return React.useSyncExternalStore(own ? subscribe : noopSubscribe, own ? ownStyle : empty);
+    return React.useSyncExternalStore(own ? subscribeNameStyle : noopSubscribe, own ? getOwnStyle : empty);
+}
+
+export function useRenderedNameStyle(userId?: string) {
+    const own = useLocalNameStyle(userId);
+    return usePeerLook(userId)?.nameStyle ?? own;
 }
 
 export function clearLocalNameStyle() {

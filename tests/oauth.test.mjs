@@ -85,7 +85,7 @@ async function setup(t, allowHttp = false, httpsProxy = false) {
 test("a public relay verifies Discord identity and automatically hands the matching plugin a revocable session", async t => {
     const { launch, begin, file, calls } = await setup(t);
     const connect = await launch();
-    assert.deepEqual(await (await connect("/v1/info")).json(), { mode: "discord", writes: "post" });
+    assert.deepEqual(await (await connect("/v1/info")).json(), { mode: "discord", writes: "post", fullLook: 2 });
     assert.equal((await connect("/v1/looks")).status, 401);
     const pairing = await begin(connect, id, id, "consent-1");
     assert.equal((await connect("/v1/auth/claim", "POST", pairing.ticket)).status, 202);

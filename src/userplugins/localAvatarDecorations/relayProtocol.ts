@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import type { DiscordReference } from "./assets";
+import type { DiscordReference, NativeWearable } from "./assets";
 
 export const RELAY_MEMBER_LIMIT = 32;
 export const RELAY_SNAPSHOT_BYTES = 64 * 1024;
@@ -67,4 +67,184 @@ function isRelayHostname(host: string) {
 
 export function isLoopbackRelay(origin: string) {
     return ["127.0.0.1", "localhost", "[::1]"].includes(new URL(origin).hostname);
+}
+
+export const FULL_LOOK_JSON_BYTES = 16 * 1024;
+export const FULL_SNAPSHOT_BYTES = RELAY_MEMBER_LIMIT * (FULL_LOOK_JSON_BYTES + 128) + 128;
+export const FULL_LOOK_SLOTS = ["decoration", "avatar", "banner"] as const;
+export type LookSlot = typeof FULL_LOOK_SLOTS[number];
+export type ProfileColors = [number, number];
+export type FullLook = {
+    decoration?: PublishedLook["look"];
+    avatar?: true;
+    banner?: true;
+    colors?: ProfileColors;
+    nameStyle?: import("./nameStyles").LocalNameStyle;
+    equipped?: import("./wearables").Equipped;
+};
+export type PublishedFullLook = { userId: string; revision: string; look: FullLook; };
+
+const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const color = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 0xffffff;
+export const isProfileColors = (v: unknown): v is ProfileColors => Array.isArray(v) && v.length === 2 && v.every(color);
+const assetId = (v: unknown): v is string => typeof v === "string" && /^[a-z0-9_-]{1,128}$/i.test(v);
+const assetPath = (v: unknown): v is string => typeof v === "string" && v.length <= 384 &&
+    /^[a-z0-9_-]+(?:\/[a-z0-9_-]+)*(?:\.[a-z0-9]+)?$/i.test(v);
+const numberRange = (v: unknown, min: number, max: number): v is number =>
+    typeof v === "number" && Number.isFinite(v) && v >= min && v <= max;
+const safeText = (v: unknown): v is string => typeof v === "string" && v.length <= 192 && !/[\x00-\x1f]/.test(v);
+function cdnUrl(v: unknown): v is string {
+    if (typeof v !== "string" || v.length > 512 || !/^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\//.test(v)) return false;
+    try {
+        const url = new URL(v);
+        return !url.hash && !url.searchParams.has("url") &&
+            /^\/(?:assets|profile-effects|collectibles|media\/v1\/collectibles-shop)\//.test(url.pathname) &&
+            !/[\s"'()\\]/.test(v);
+    } catch { return false; }
+}
+
+function wearable(value: unknown, type: 1 | 2 | 3) {
+    if (!record(value) || value.type !== type || typeof value.skuId !== "string" || !relayUserId.test(value.skuId)) return;
+    const out: NativeWearable & Record<string, unknown> = { type, skuId: value.skuId, id: value.skuId };
+    for (const key of ["label", "title", "description", "accessibilityLabel"]) {
+        if (safeText(value[key])) out[key] = value[key];
+    }
+    const urls = ["thumbnailPreviewSrc", "reducedMotionSrc", "staticFrameSrc"];
+    for (const key of urls) if (cdnUrl(value[key])) out[key] = value[key];
+    if (type === 2) {
+        if (!assetPath(value.asset)) return;
+        out.asset = value.asset;
+        if (assetId(value.palette)) out.palette = value.palette;
+        if (record(value.assets)) {
+            const assets: Record<string, string> = {};
+            for (const key of ["animatedImageUrl", "staticImageUrl", "animated_image_url", "static_image_url",
+                "animatedImagePath", "staticImagePath", "videoPath"]) {
+                const art = value.assets[key];
+                if (cdnUrl(art) || (/Path$/.test(key) && assetPath(art))) assets[key] = art;
+            }
+            out.assets = assets;
+        }
+    } else if (type === 3) {
+        if (!numberRange(value.innerWidth, 1, 2000) || !Array.isArray(value.layers) ||
+            !value.layers.length || value.layers.length > 16) return;
+        out.innerWidth = value.innerWidth;
+        for (const key of ["overflowTop", "overflowBottom", "overflowHorizontal"]) {
+            out[key] = numberRange(value[key], 0, 1000) ? value[key] : 0;
+        }
+        const layers: unknown[] = [];
+        for (const item of value.layers) {
+            if (!record(item) || !assetId(item.id) || !["staple", "rail", "border"].some(t => t === item.type) ||
+                !["top", "center", "bottom"].some(a => a === item.anchor) || !["front", "back"].some(o => o === item.order)) return;
+            layers.push({ id: item.id, type: item.type, anchor: item.anchor, order: item.order, responsive: item.responsive === true });
+        }
+        out.layers = layers;
+    } else {
+        if (!Array.isArray(value.effects) || !value.effects.length || value.effects.length > 32) return;
+        if (assetId(value.animationType) || numberRange(value.animationType, 0, 32)) out.animationType = value.animationType;
+        const effects: unknown[] = [];
+        for (const layer of value.effects) {
+            if (!record(layer) || !cdnUrl(layer.src)) return;
+            const duration = numberRange(layer.duration, 0, 180_000) ? layer.duration : 0;
+            const loopDelay = numberRange(layer.loopDelay, 0, 180_000) ? layer.loopDelay : 0;
+            const effect: Record<string, unknown> = {
+                src: layer.src, duration, loopDelay, loop: layer.loop === true && duration + loopDelay >= 32,
+                start: numberRange(layer.start, 0, 180_000) ? layer.start : 0,
+                width: numberRange(layer.width, 1, 4096) ? layer.width : undefined,
+                height: numberRange(layer.height, 1, 4096) ? layer.height : undefined,
+                zIndex: numberRange(layer.zIndex, -100, 100) ? layer.zIndex : undefined,
+                position: record(layer.position) && numberRange(layer.position.x, -4096, 4096) && numberRange(layer.position.y, -4096, 4096)
+                    ? { x: layer.position.x, y: layer.position.y } : { x: 0, y: 0 }
+            };
+            if (Array.isArray(layer.randomizedSources)) effect.randomizedSources = layer.randomizedSources.slice(0, 12)
+                .filter(s => record(s) && cdnUrl(s.src)).map(s => ({ src: s.src }));
+            effects.push(Object.fromEntries(Object.entries(effect).filter(([, value]) => value !== undefined)));
+        }
+        out.effects = effects;
+    }
+    return out;
+}
+
+export function parseFullLook(value: unknown): FullLook | undefined {
+    if (!record(value) || !hasOnly(value, ["decoration", "avatar", "banner", "colors", "nameStyle", "equipped"])) return;
+    const out: FullLook = {};
+    if (value.decoration !== undefined) {
+        const decoration = value.decoration;
+        out.decoration = record(decoration) && decoration.kind === "file" && hasOnly(decoration, ["kind"])
+            ? { kind: "file" } : parseAssetLook(decoration);
+        if (!out.decoration) return;
+    }
+    for (const slot of ["avatar", "banner"] as const) {
+        if (value[slot] === undefined) continue;
+        if (value[slot] !== true) return;
+        out[slot] = true;
+    }
+    if (value.colors !== undefined) {
+        if (!isProfileColors(value.colors)) return;
+        out.colors = [...value.colors];
+    }
+    if (value.nameStyle !== undefined) {
+        const style = value.nameStyle;
+        const counts = [0, 1, 2, 1, 1, 1, 2, 5, 4];
+        if (!record(style) || typeof style.fontId !== "number" || ![3, 4, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17].includes(style.fontId) ||
+            typeof style.effectId !== "number" || !Number.isInteger(style.effectId) || style.effectId < 1 || style.effectId > 8 ||
+            !Array.isArray(style.colors) || !style.colors.every(color) ||
+            !(style.colors.length === counts[style.effectId] || style.effectId === 1 && style.colors.length === 0)) return;
+        out.nameStyle = { fontId: style.fontId, effectId: style.effectId, colors: [...style.colors] };
+    }
+    if (value.equipped !== undefined) {
+        if (!record(value.equipped) || !hasOnly(value.equipped, ["1", "2", "3"])) return;
+        const items: NonNullable<FullLook["equipped"]> = {};
+        for (const type of [1, 2, 3] as const) {
+            if (value.equipped[type] === undefined) continue;
+            const item = wearable(value.equipped[type], type);
+            if (!item) return;
+            items[type] = item;
+        }
+        if (Object.keys(items).length) out.equipped = items;
+    }
+    if (Object.keys(out).length) return out;
+}
+
+export function lookHasFile(look: FullLook, slot: LookSlot) {
+    return slot === "decoration" ? look.decoration?.kind === "file" : look[slot] === true;
+}
+
+export function unpackLook(bytes: Uint8Array, maxImage: number) {
+    if (bytes.length < 4) return;
+    const headerLength = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0);
+    if (!headerLength || headerLength > FULL_LOOK_JSON_BYTES || 4 + headerLength > bytes.length) return;
+    let header: unknown;
+    try { header = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(4, 4 + headerLength))); }
+    catch { return; }
+    if (!record(header) || !hasOnly(header, ["look", "sizes"]) || !record(header.sizes) ||
+        !hasOnly(header.sizes, FULL_LOOK_SLOTS)) return;
+    const look = parseFullLook(header.look);
+    if (!look) return;
+    const files: Partial<Record<LookSlot, Uint8Array>> = {};
+    let offset = 4 + headerLength;
+    for (const slot of FULL_LOOK_SLOTS) {
+        const size = header.sizes[slot];
+        if (!lookHasFile(look, slot)) {
+            if (size !== undefined) return;
+            continue;
+        }
+        if (!numberRange(size, 1, maxImage) || !Number.isInteger(size) || offset + size > bytes.length) return;
+        files[slot] = bytes.subarray(offset, offset + size);
+        offset += size;
+    }
+    if (offset === bytes.length) return { look, files };
+}
+
+export function packLook(look: FullLook, files: Partial<Record<LookSlot, Blob>>) {
+    const sizes: Partial<Record<LookSlot, number>> = {};
+    const images: Blob[] = [];
+    for (const slot of FULL_LOOK_SLOTS) {
+        const image = files[slot];
+        if (image) { sizes[slot] = image.size; images.push(image); }
+    }
+    const header = new TextEncoder().encode(JSON.stringify({ look, sizes }));
+    if (header.length > FULL_LOOK_JSON_BYTES) throw new Error("Shared look is too large.");
+    const prefix = new Uint8Array(4);
+    new DataView(prefix.buffer).setUint32(0, header.length);
+    return new Blob([prefix, header, ...images]);
 }

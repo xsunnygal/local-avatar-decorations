@@ -6,13 +6,17 @@ import * as DataStore from "@api/DataStore";
 import type { PluginNative } from "@utils/types";
 import { React } from "@webpack/common";
 
+import { getAppearance, readProfileImage, setPeerLooks, subscribeAppearance } from "./appearance";
+import type { PeerLook } from "./appearance";
+import { getOwnStyle, subscribeNameStyle } from "./nameStyles";
+import { getOwnItems, subscribeWearables } from "./wearables";
 import { getDiscordImageSources, MAX_IMAGE_BYTES, readCustomDecoration } from "./assets";
 import type { ImageSources, Selection } from "./assets";
 import { getDecorImageSources } from "./decor";
 import { checkRelayAnimation } from "./relayImages";
 import { relayHex, relayProofEpoch, relayProofHeader, relayProofMessage, relayPublicKey } from "./relayProof";
-import { isLoopbackRelay, parseAssetLook, RELAY_LEASE_MS, RELAY_MEMBER_LIMIT, RELAY_SNAPSHOT_BYTES, relayKey, relayOrigin, relayRevision, relayUserId } from "./relayProtocol";
-import type { AssetLook, PublishedLook } from "./relayProtocol";
+import { FULL_LOOK_SLOTS, FULL_SNAPSHOT_BYTES, lookHasFile, packLook, parseFullLook, isLoopbackRelay, parseAssetLook, RELAY_LEASE_MS, RELAY_MEMBER_LIMIT, RELAY_SNAPSHOT_BYTES, relayKey, relayOrigin, relayRevision, relayUserId } from "./relayProtocol";
+import type { AssetLook, LookSlot, PublishedFullLook, PublishedLook } from "./relayProtocol";
 import { currentUserId, getActive, isEnabled, renderSources, setPeerSources, subscribeActive } from "./state";
 
 interface RelayConfig {
@@ -27,8 +31,11 @@ interface Session {
     userId: string;
     config: RelayConfig;
     cancel: AbortController;
-    peerCache: Map<string, { revision: string; sources: ImageSources; }>;
-    published?: { selection: Selection; revision: string; };
+    peerCache: Map<string, { revision: string; look: PeerLook; complete: boolean; }>;
+    published?: { local: ReturnType<typeof localSnapshot>; revision: string; };
+    full?: boolean;
+    nextFullProbe?: number;
+    unshared?: boolean;
     attempted: boolean;
     lastSnapshot: number;
     timer?: ReturnType<typeof setTimeout>;
@@ -200,15 +207,32 @@ export function parseRelaySnapshot(value: unknown, self: string): PublishedLook[
     return result;
 }
 
-async function fetchFile(s: Session, item: PublishedLook, signal: AbortSignal) {
-    const path = "/v1/art/" + item.userId + "/" + item.revision;
+export function parseFullSnapshot(value: unknown, self: string): PublishedFullLook[] {
+    const data = value as { userId?: unknown; looks?: unknown; } | null;
+    if (data?.userId !== self || !Array.isArray(data.looks) || data.looks.length > RELAY_MEMBER_LIMIT) {
+        throw new Error("Wrong account or invalid response from relay.");
+    }
+    const seen = new Set<string>();
+    return data.looks.flatMap(item => {
+        if (typeof item?.userId !== "string" || !relayUserId.test(item.userId) || seen.has(item.userId) ||
+            typeof item?.revision !== "string" || !relayRevision.test(item.revision)) throw new Error("Invalid relay entry.");
+        const look = parseFullLook(item.look);
+        if (!look) throw new Error("Invalid shared profile.");
+        seen.add(item.userId);
+        return item.userId === self ? [] : [{ userId: item.userId, revision: item.revision, look }];
+    });
+}
+
+async function fetchFile(s: Session, item: PublishedFullLook, slot: LookSlot, signal: AbortSignal) {
+    const suffix = item.userId + "/" + item.revision;
+    const path = s.full ? "/v2/art/" + suffix + "/" + slot : "/v1/art/" + suffix;
     const response = await request(s.config, path, "GET", { signal });
     if (!response.ok) return;
     const file = await limitedBody(response, MAX_IMAGE_BYTES);
     const { image } = await readCustomDecoration(file);
     checkRelayAnimation(new Uint8Array(await image.arrayBuffer()));
     if (signal.aborted) return;
-    return renderSources({ version: 1, kind: "local", filename: "shared-decoration", image }, false);
+    return renderSources({ version: 1, kind: "local", filename: "shared-profile-image", image }, false);
 }
 
 function cdnSources(look: AssetLook): ImageSources {
@@ -218,28 +242,58 @@ function cdnSources(look: AssetLook): ImageSources {
 }
 
 function refreshPeerSources(s: Session) {
-    if (active(s)) setPeerSources(new Map([...s.peerCache].map(([id, entry]) => [id, entry.sources])));
+    if (!active(s)) return;
+    const looks = new Map([...s.peerCache].map(([id, entry]) => [id, entry.look]));
+    setPeerLooks(looks);
+    setPeerSources(new Map([...looks].flatMap(([id, look]) => look.decoration ? [[id, look.decoration] as const] : [])));
 }
 
 async function receive(s: Session) {
-    const response = await request(s.config, "/v1/looks", "GET", { signal: s.cancel.signal });
+    let response: Response;
+    if (s.full !== false || Date.now() >= (s.nextFullProbe ?? 0)) {
+        response = await request(s.config, "/v2/looks", "GET", { signal: s.cancel.signal });
+        if (response.status === 404) { s.full = false; s.nextFullProbe = Date.now() + RELAY_LEASE_MS; }
+        else {
+            if (response.ok) {
+                if (s.full === false) { s.published = undefined; s.dirty = true; }
+                s.full = true;
+            }
+            return receiveResponse(s, response, true);
+        }
+    }
+    response = await request(s.config, "/v1/looks", "GET", { signal: s.cancel.signal });
+    return receiveResponse(s, response, false);
+}
+
+async function receiveResponse(s: Session, response: Response, full: boolean) {
     if (response.status === 401 || response.status === 428) {
         s.lastSnapshot = 0;
         throw new Error("Relay key rejected.");
     }
     if (!response.ok) throw new Error("Relay unavailable.");
-    const entries = parseRelaySnapshot(JSON.parse(await (await limitedBody(response, RELAY_SNAPSHOT_BYTES)).text()), s.userId);
+    const json = JSON.parse(await (await limitedBody(response, full ? FULL_SNAPSHOT_BYTES : RELAY_SNAPSHOT_BYTES)).text());
+    const entries: PublishedFullLook[] = full ? parseFullSnapshot(json, s.userId)
+        : parseRelaySnapshot(json, s.userId).map(item => ({ ...item, look: { decoration: item.look } }));
     if (!active(s)) return;
     s.lastSnapshot = Date.now();
-    const revisions = new Map(entries.map(({ userId, revision }) => [userId, revision]));
+    const revisions = new Map(entries.map(({ userId, revision }) => [userId, revision] as const));
     for (const [id, item] of s.peerCache) {
         if (revisions.get(id) !== item.revision) s.peerCache.delete(id);
     }
-    const imageJobs: PublishedLook[] = [];
-    for (const item of entries) {
-        if (s.peerCache.has(item.userId)) continue;
-        if (item.look.kind === "file") imageJobs.push(item);
-        else s.peerCache.set(item.userId, { revision: item.revision, sources: cdnSources(item.look) });
+    const imageJobs: { entry: PublishedFullLook; slot: LookSlot; }[] = [];
+    for (const entry of entries) {
+        const { userId, look, revision } = entry;
+        let cached = s.peerCache.get(userId);
+        if (cached?.complete) continue;
+        if (!cached) {
+            const { decoration, colors, equipped, nameStyle } = look;
+            cached = { revision, complete: false, look: { revision, colors, equipped, nameStyle,
+                decoration: decoration && decoration.kind !== "file" ? cdnSources(decoration) : undefined } };
+            s.peerCache.set(userId, cached);
+        }
+        const missing = FULL_LOOK_SLOTS.filter(slot => lookHasFile(look, slot) && !cached!.look[slot]);
+        cached.complete = !missing.length;
+        for (const slot of missing) imageJobs.push({ entry, slot });
     }
     refreshPeerSources(s);
     // Keep requests bounded even when all other members publish a new image at once.
@@ -247,11 +301,12 @@ async function receive(s: Session) {
     let cursor = 0;
     await Promise.all(Array.from({ length: Math.min(4, imageJobs.length) }, async () => {
         while (cursor < imageJobs.length && !signal.aborted && active(s)) {
-            const item = imageJobs[cursor++];
+            const { entry, slot } = imageJobs[cursor++];
             try {
-                const sources = await fetchFile(s, item, signal);
-                if (sources && active(s)) {
-                    s.peerCache.set(item.userId, { revision: item.revision, sources });
+                const sources = await fetchFile(s, entry, slot, signal);
+                const cached = s.peerCache.get(entry.userId);
+                if (sources && active(s) && cached?.revision === entry.revision) {
+                    cached.look = { ...cached.look, [slot]: sources };
                     refreshPeerSources(s);
                 }
             } catch {
@@ -266,66 +321,117 @@ async function withdraw(config: RelayConfig, signal?: AbortSignal) {
     return response.ok;
 }
 
+function localSnapshot() {
+    return [getActive(), getAppearance()?.saved, getOwnItems(), getOwnStyle()] as const;
+}
+
+function selectionAsset(selection: Selection, sources: ImageSources): AssetLook | undefined {
+    if (selection.kind === "decor") return parseAssetLook({ kind: "decor", hash: selection.hash, animated: selection.animated });
+    if (selection.kind === "discord") return parseAssetLook({
+        kind: "discord",
+        reference: selection.references.find(ref => getDiscordImageSources(ref).staticUrl === sources.staticUrl),
+        animated: !!sources.animatedUrl
+    });
+}
+async function validatedImage(file: Blob) {
+    const { image } = await readCustomDecoration(file);
+    checkRelayAnimation(new Uint8Array(await image.arrayBuffer()));
+    return image;
+}
+async function galleryFile(url: string, signal: AbortSignal) {
+    const bridge = httpBridge();
+    let file: Blob;
+    if (bridge?.fetchGalleryImage) {
+        const buffer = await bridge.fetchGalleryImage(url);
+        file = new Blob([buffer], { type: url.endsWith(".webp") ? "image/webp" : "" });
+    } else {
+        const response = await fetch(url, { signal, redirect: "error", credentials: "omit", referrerPolicy: "no-referrer" });
+        if (!response.ok) throw new Error("Gallery image unavailable.");
+        file = await limitedBody(response, MAX_IMAGE_BYTES);
+    }
+    return validatedImage(await readProfileImage(file));
+}
+
 async function publish(s: Session) {
     if (!s.config.share) return;
-    const equipped = getActive();
-    const selection = equipped?.selection;
-    if (!equipped || !selection || selection.kind === "gallery") {
+    const local = localSnapshot();
+    const [activeDecoration, appearance, equipped, nameStyle] = local;
+    const selection = activeDecoration?.selection;
+    const hasExtra = !!(appearance?.avatar || appearance?.banner || appearance?.colors || nameStyle || Object.keys(equipped ?? {}).length);
+    if (!selection && !hasExtra || s.full === false && (!selection || selection.kind === "gallery")) {
         if (s.attempted) {
-            if (!await withdraw(s.config, s.cancel.signal)) throw new Error("Couldn't clear the shared decoration.");
+            if (!await withdraw(s.config, s.cancel.signal)) throw new Error("Couldn't clear the shared look.");
             s.published = undefined;
             s.attempted = false;
         }
         return;
     }
-    if (s.published?.selection === selection) {
+    if (s.published?.local.every((value, index) => value === local[index])) {
         const response = await request(s.config, "/v1/me/" + s.published.revision, "POST", { signal: s.cancel.signal });
         if (response.ok) return;
-        if (response.status !== 404) throw new Error("Couldn't refresh the shared decoration.");
+        if (response.status !== 404) throw new Error("Couldn't refresh the shared look.");
         s.published = undefined;
     }
 
-    let body: Blob | string;
-    let type = "application/json";
-    if (selection.kind === "local") {
-        const { image } = await readCustomDecoration(selection.image);
-        checkRelayAnimation(new Uint8Array(await image.arrayBuffer()));
-        body = image;
-        type = "application/octet-stream";
-    } else {
-        const asset = selection.kind === "decor"
-            ? { kind: "decor", hash: selection.hash, animated: selection.animated }
-            : {
-                kind: "discord",
-                reference: selection.references.find(ref => getDiscordImageSources(ref).staticUrl === equipped.sources.staticUrl),
-                animated: !!equipped.sources.animatedUrl
-            };
-        if (!parseAssetLook(asset)) throw new Error("This decoration can't be shared.");
-        body = JSON.stringify(asset);
+    const files: Partial<Record<LookSlot, Blob>> = {};
+    let decoration: PublishedLook["look"] | undefined;
+    if (selection && activeDecoration) {
+        if (selection.kind === "local") files.decoration = await validatedImage(selection.image);
+        else if (selection.kind === "gallery") {
+            try { files.decoration = await galleryFile(selection.url, s.cancel.signal); }
+            catch {
+                if (!hasExtra) throw new Error("Couldn't download the gallery decoration for sharing.");
+                s.unshared = true;
+            }
+        } else decoration = selectionAsset(selection, activeDecoration.sources);
+        if (files.decoration) decoration = { kind: "file" };
     }
     if (!active(s)) return;
     s.attempted = true;
-    const response = await request(s.config, "/v1/me", "POST", { signal: s.cancel.signal, body, type });
-    if (!response.ok) throw new Error("Relay rejected the decoration.");
+    const send = (path: string, body: Blob | string, type: string) =>
+        request(s.config, path, "POST", { signal: s.cancel.signal, body, type });
+    let response: Response | undefined;
+    if (s.full !== false && (hasExtra || selection?.kind === "gallery")) {
+        if (appearance?.avatar) files.avatar = await validatedImage(appearance.avatar);
+        if (appearance?.banner) files.banner = await validatedImage(appearance.banner);
+        const look = parseFullLook({ decoration, avatar: files.avatar ? true : undefined, banner: files.banner ? true : undefined,
+            colors: appearance?.colors, equipped, nameStyle });
+        if (!look) throw new Error("Invalid shared look.");
+        if (!active(s)) return;
+        response = await send("/v2/me", packLook(look, files), "application/octet-stream");
+        if (response.status === 404) { s.full = false; s.nextFullProbe = Date.now() + RELAY_LEASE_MS; response = undefined; }
+        else if (response.ok) s.full = true;
+    }
+    if (!response) {
+        if (selection?.kind === "gallery" || !decoration) {
+            await withdraw(s.config, s.cancel.signal);
+            s.attempted = false;
+            return;
+        }
+        response = files.decoration ? await send("/v1/me", files.decoration, "application/octet-stream")
+            : await send("/v1/me", JSON.stringify(decoration), "application/json");
+    }
+    if (!response.ok) throw new Error("Relay rejected the look.");
     const { revision } = JSON.parse(await (await limitedBody(response, 2048)).text());
     if (typeof revision !== "string" || !relayRevision.test(revision)) throw new Error("Invalid relay revision.");
-    s.published = { selection, revision };
+    s.published = { local, revision };
 }
 
 async function cycle(s: Session) {
     let detail: string | undefined;
     try {
+        if (!s.published?.local.every((value, index) => value === localSnapshot()[index])) s.unshared = false;
         await publish(s);
     } catch {
         if (active(s)) {
             // Don't keep showing the previous decoration after an unsupported or failed change.
-            if (s.published?.selection !== getActive()?.selection && s.attempted) {
+            if (!s.published?.local.every((value, index) => value === localSnapshot()[index]) && s.attempted) {
                 try {
                     if (await withdraw(s.config, s.cancel.signal)) s.attempted = false;
                 } catch { }
                 s.published = undefined;
             }
-            detail = "Couldn't share this decoration. It still works locally.";
+            detail = "Couldn't share this look. It still works locally.";
         }
     }
     if (!active(s)) return;
@@ -342,9 +448,10 @@ async function cycle(s: Session) {
             : "Can't reach the relay. Retrying…";
     }
     if (active(s)) {
-        const gallery = s.config.share && getActive()?.selection.kind === "gallery";
+
         setStatus({ origin: s.config.origin, share: s.config.share, peers: s.peerCache.size,
-            detail: detail ?? (gallery ? "Gallery links stay local. Import the image file to share it." : undefined) });
+            detail: detail ?? (s.full === false ? "Update the relay to share your whole look." :
+                s.unshared ? "Gallery art couldn’t be downloaded. The rest of your look is shared." : undefined) });
     }
 }
 
@@ -374,14 +481,17 @@ export function clearRelaySession() {
         session = undefined;
     }
     setPeerSources(new Map());
+    setPeerLooks(new Map());
     setStatus(idle);
 }
 
 function startRelay(userId: string, config: RelayConfig) {
     clearRelaySession();
+    const changed = () => { if (config.share) schedule(s, 300); };
+    const subscriptions = [subscribeActive(changed), subscribeAppearance(changed), subscribeWearables(changed), subscribeNameStyle(changed)];
     const s: Session = {
         userId, config, cancel: new AbortController(), peerCache: new Map(), attempted: config.share, lastSnapshot: 0,
-        unsubscribe: subscribeActive(() => { if (config.share) schedule(s, 300); })
+        unsubscribe: () => { for (const unsubscribe of subscriptions) unsubscribe(); }
     };
     session = s;
     setStatus({ origin: config.origin, share: config.share, detail: "Connecting…" });
@@ -556,7 +666,7 @@ export async function changeRelaySharing(share: boolean) {
     try { cleared = await withdraw(s.config); } catch { }
     if (currentUserId() !== s.userId || !isEnabled()) return;
     startRelay(s.userId, config);
-    if (!cleared) return "Sharing is off. Your last decoration will expire on the relay within a minute.";
+    if (!cleared) return "Sharing is off. Your last shared look will expire on the relay within a minute.";
 }
 
 export async function disconnectRelay() {

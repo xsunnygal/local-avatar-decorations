@@ -10,7 +10,7 @@ import { Button } from "@components/Button";
 import ErrorBoundary from "@components/ErrorBoundary";
 import definePlugin, { OptionType } from "@utils/types";
 import { Menu, Modal, openModal, React } from "@webpack/common";
-import type { ReactNode } from "react";
+import type { ComponentType, ReactNode } from "react";
 
 import { entryFromShopPreview, referencesFromAvatar } from "./assets";
 import type { ShopPreview, WardrobeEntry } from "./assets";
@@ -18,13 +18,22 @@ import { clearFavoritesSession, loadFavorites, setFavorite, useFavorites } from 
 import { clearHistorySession, loadHistory } from "./history";
 import { EmptyStarGlyph, FilledStarGlyph, ShirtGlyph } from "./icons";
 import type { NativeIconButton, NativeTooltip } from "./icons";
-import { clearLocalNameStyle, loadLocalNameStyle, useLocalNameStyle } from "./nameStyles";
+import { clearAppearance, getProfileAvatar, loadAppearance, useProfileAvatar, useProfileBanner, useProfileImage } from "./appearance";
+import { clearLocalNameStyle, loadLocalNameStyle, useRenderedNameStyle } from "./nameStyles";
 import { patches } from "./patches";
 import { clearRelaySession, loadRelay } from "./relayClient";
 import { RelaySettings } from "./relaySettings";
 import { clearSession, currentUserId, isEnabled, loadCurrent, setSelection, start, stop, useAccountUrl, useActive, useAvatarUrl } from "./state";
 import { errorMessage, isEntryWorn, WardrobePanel, wearEntry } from "./wardrobe";
-import { clearLocalWearables, getLocalProfileItem, loadLocalWearables, useEquipped, useLocalDisplayProfile, useLocalNameplate } from "./wearables";
+import { clearLocalWearables, getLocalProfileItem, hasLocalProfileTheme, loadLocalWearables, useEquipped, useLocalDisplayProfile, useLocalNameplate } from "./wearables";
+
+const AccountProfileAvatar = ErrorBoundary.wrap(function AccountProfileAvatar({ Component, user, src, ...props }: {
+    Component: ComponentType<{ src?: string; }>;
+    user: { id?: string; };
+    src?: string;
+}) {
+    return <Component {...props} src={useProfileImage(user?.id, "avatar", false) ?? src} />;
+}, { noop: true });
 
 function ShopWearButton({ entry }: { entry: WardrobeEntry; }) {
     const active = useActive();
@@ -152,6 +161,7 @@ const plugin = definePlugin({
     start() {
         start();
         void loadLocalWearables();
+        void loadAppearance();
         void loadFavorites();
         void loadHistory(currentUserId());
         void loadLocalNameStyle();
@@ -161,6 +171,7 @@ const plugin = definePlugin({
         clearRelaySession();
         stop();
         clearLocalWearables();
+        clearAppearance();
         clearFavoritesSession();
         clearHistorySession();
         clearLocalNameStyle();
@@ -172,7 +183,12 @@ const plugin = definePlugin({
     renderProfileWardrobe,
     useLocalNameplate,
     useLocalDisplayProfile,
-    useLocalNameStyle,
+    hasLocalProfileTheme,
+    useRenderedNameStyle,
+    getProfileAvatar,
+    AccountProfileAvatar,
+    useProfileAvatar,
+    useProfileBanner,
     getLocalProfileItem,
 
     toolboxActions: {
@@ -183,6 +199,7 @@ const plugin = definePlugin({
         CONNECTION_OPEN: () => {
             void loadCurrent();
             void loadLocalWearables();
+            void loadAppearance();
             void loadFavorites();
             void loadHistory(currentUserId());
             void loadLocalNameStyle();
@@ -192,6 +209,7 @@ const plugin = definePlugin({
             clearRelaySession();
             clearSession();
             clearLocalWearables();
+            clearAppearance();
             clearFavoritesSession();
             clearHistorySession();
             clearLocalNameStyle();

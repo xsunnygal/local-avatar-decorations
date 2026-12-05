@@ -146,3 +146,26 @@ test("clearing a look invalidates an upload that already started", async t => {
     assert.equal(await finished, 409);
     assert.deepEqual((await looks(keyB)).looks, []);
 });
+
+test("full look framing accepts only bounded slots and never accepts arbitrary artwork URLs", async () => {
+    const {
+        packLook, parseFullLook, unpackLook
+    } = await import("../src/userplugins/localAvatarDecorations/relayProtocol.ts");
+    assert.equal(parseFullLook({ avatar: "https://example.net/avatar.png" }), undefined);
+    assert.equal(parseFullLook({ colors: [1, 0x1000000] }), undefined);
+    assert.equal(parseFullLook({ nameStyle: { fontId: 55, effectId: 1, colors: [1] } }), undefined);
+    assert.equal(parseFullLook({ equipped: { 1: { type: 1, skuId: "123456789012345678",
+        effects: [{ src: "https://cdn.discordapp.com.example.net/assets/a.png" }] } } }), undefined);
+    assert.equal(parseFullLook({ equipped: { 2: { type: 2, skuId: "123456789012345678", asset: "../../secret" } } }), undefined);
+
+    const image = new Blob(["12345"]);
+    const good = new Uint8Array(await packLook({ avatar: true, colors: [1, 2] }, { avatar: image }).arrayBuffer());
+    assert.deepEqual(unpackLook(good, 5).look, { avatar: true, colors: [1, 2] });
+    assert.equal(unpackLook(good, 4), undefined);
+    assert.equal(unpackLook(good.subarray(0, -1), 5), undefined);
+    assert.equal(unpackLook(Buffer.concat([good, Buffer.from([0])]), 5), undefined);
+    const missing = new Uint8Array(await packLook({ banner: true }, {}).arrayBuffer());
+    assert.equal(unpackLook(missing, 5), undefined);
+    const extra = new Uint8Array(await packLook({ colors: [1, 2] }, { banner: image }).arrayBuffer());
+    assert.equal(unpackLook(extra, 5), undefined);
+});

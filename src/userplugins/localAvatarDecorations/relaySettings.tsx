@@ -83,7 +83,7 @@ export const RelaySettings = ErrorBoundary.wrap(() => {
 
     return <section className="vc-lad-panel vc-lad-relay" aria-label="Decoration Sync">
         <h3 className="vc-lad-title">Decoration Sync</h3>
-        <p className="vc-lad-muted">Everyone using the same server can see each other's avatars!</p>
+        <p className="vc-lad-muted">Everyone using the same relay can see each other’s shared looks.</p>
         {!isEnabled() || !userId ? <p>Enable the plugin and sign in to use sync.</p> : status.origin ? <>
             <p className="vc-lad-secondary-text">{status.origin}</p>
             <label className="vc-lad-row">
@@ -91,12 +91,12 @@ export const RelaySettings = ErrorBoundary.wrap(() => {
                     onChange={event => {
                         const checked = event.currentTarget.checked;
                         void run(() => changeRelaySharing(checked));
-                    }} /> Share my avatar decoration
+                    }} /> Share my look
             </label>
             <div className="vc-lad-actions">
                 <Button type="button" variant="secondary" disabled={busy} onClick={() => void run(disconnectRelay)}>Disconnect</Button>
             </div>
-            {status.peers != null && <p className="vc-lad-muted">{status.peers} fwiends sharing custom avatars</p>}
+            {status.peers != null && <p className="vc-lad-muted">{status.peers} fwiends sharing their looks</p>}
         </> : pairing ? <>
             <p>Use the same Discord account as Vesktop. Once verified, your current avatar decoration will sync automatically.</p>
             <div className="vc-lad-actions">
