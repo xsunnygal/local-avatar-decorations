@@ -71,13 +71,20 @@ export function isLoopbackRelay(origin: string) {
 
 export const FULL_LOOK_JSON_BYTES = 16 * 1024;
 export const FULL_SNAPSHOT_BYTES = RELAY_MEMBER_LIMIT * (FULL_LOOK_JSON_BYTES + 128) + 128;
-export const FULL_LOOK_SLOTS = ["decoration", "avatar", "banner"] as const;
+export const FULL_LOOK_SLOTS = ["decoration", "avatar", "banner", "background"] as const;
 export type LookSlot = typeof FULL_LOOK_SLOTS[number];
 export type ProfileColors = [number, number];
+export interface GradientStop { at: number; color: number; }
+export interface ProfileGradient { angle: number; stops: GradientStop[]; }
+export const MAX_GRADIENT_STOPS = 8;
+export const DEFAULT_BACKGROUND_SHADE = 50;
 export type FullLook = {
     decoration?: PublishedLook["look"];
     avatar?: true;
     banner?: true;
+    background?: true;
+    backgroundShade?: number;
+    gradient?: ProfileGradient;
     colors?: ProfileColors;
     nameStyle?: import("./nameStyles").LocalNameStyle;
     equipped?: import("./wearables").Equipped;
@@ -93,6 +100,25 @@ const assetPath = (v: unknown): v is string => typeof v === "string" && v.length
 const numberRange = (v: unknown, min: number, max: number): v is number =>
     typeof v === "number" && Number.isFinite(v) && v >= min && v <= max;
 const safeText = (v: unknown): v is string => typeof v === "string" && v.length <= 192 && !/[\x00-\x1f]/.test(v);
+export function parseProfileGradient(value: unknown): ProfileGradient | undefined {
+    if (!record(value) || !hasOnly(value, ["angle", "stops"]) || !numberRange(value.angle, 0, 359) ||
+        !Number.isInteger(value.angle) || !Array.isArray(value.stops) || value.stops.length < 2 ||
+        value.stops.length > MAX_GRADIENT_STOPS) return;
+    const stops: GradientStop[] = [];
+    for (const stop of value.stops) {
+        if (!record(stop) || !hasOnly(stop, ["at", "color"]) || !numberRange(stop.at, 0, 100) ||
+            !Number.isInteger(stop.at) || !color(stop.color)) return;
+        stops.push({ at: stop.at, color: stop.color });
+    }
+    return { angle: value.angle, stops: stops.sort((a, b) => a.at - b.at) };
+}
+
+export const isBackgroundShade = (value: unknown): value is number =>
+    numberRange(value, 0, 90) && Number.isInteger(value);
+export function gradientColors(gradient: ProfileGradient): ProfileColors {
+    return [gradient.stops[0].color, gradient.stops[gradient.stops.length - 1].color];
+}
+
 function cdnUrl(v: unknown): v is string {
     if (typeof v !== "string" || v.length > 512 || !/^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\//.test(v)) return false;
     try {
@@ -165,7 +191,7 @@ function wearable(value: unknown, type: 1 | 2 | 3) {
 }
 
 export function parseFullLook(value: unknown): FullLook | undefined {
-    if (!record(value) || !hasOnly(value, ["decoration", "avatar", "banner", "colors", "nameStyle", "equipped"])) return;
+    if (!record(value) || !hasOnly(value, ["decoration", "avatar", "banner", "background", "backgroundShade", "gradient", "colors", "nameStyle", "equipped"])) return;
     const out: FullLook = {};
     if (value.decoration !== undefined) {
         const decoration = value.decoration;
@@ -173,7 +199,7 @@ export function parseFullLook(value: unknown): FullLook | undefined {
             ? { kind: "file" } : parseAssetLook(decoration);
         if (!out.decoration) return;
     }
-    for (const slot of ["avatar", "banner"] as const) {
+    for (const slot of ["avatar", "banner", "background"] as const) {
         if (value[slot] === undefined) continue;
         if (value[slot] !== true) return;
         out[slot] = true;
@@ -181,6 +207,16 @@ export function parseFullLook(value: unknown): FullLook | undefined {
     if (value.colors !== undefined) {
         if (!isProfileColors(value.colors)) return;
         out.colors = [...value.colors];
+    }
+    if (value.gradient !== undefined) {
+        const gradient = parseProfileGradient(value.gradient);
+        if (!gradient) return;
+        out.gradient = gradient;
+        out.colors = gradientColors(gradient);
+    }
+    if (value.backgroundShade !== undefined) {
+        if (!out.background || !isBackgroundShade(value.backgroundShade)) return;
+        out.backgroundShade = value.backgroundShade;
     }
     if (value.nameStyle !== undefined) {
         const style = value.nameStyle;

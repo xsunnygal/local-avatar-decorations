@@ -11,9 +11,8 @@ import { findComponentByCodeLazy } from "@webpack";
 import { AccessibilityStore, IconUtils, React, Select, UserStore } from "@webpack/common";
 import type { ComponentProps, ComponentType, ReactNode } from "react";
 
-import { readProfileImage, setAppearance, useAppearance } from "./appearance";
-import type { Appearance, ProfileImageSlot } from "./appearance";
-import type { ProfileColors } from "./relayProtocol";
+import { setAppearance, useAppearance } from "./appearance";
+import { ProfileAppearanceEditor } from "./profileEditor";
 import { avatarEntry, avatarEntryKey, AVATAR_DECORATION, GALLERY_PAGE, getDiscordImageSources, nativeEntry, parseDiscordReference, parseGalleryDecoration, profileFrameArtwork, PROFILE_FRAME, referenceKey, referenceLabel } from "./assets";
 import type { CosmeticType, ImageSources, Selection, WardrobeEntry } from "./assets";
 import { getDecorImageSources, loadDecorCatalog, parseDecorArtwork } from "./decor";
@@ -320,69 +319,6 @@ function AvatarImport({ disabled, onImport }: { disabled: boolean; onImport(sele
     </div>;
 }
 
-function ProfileAppearanceEditor({ disabled, avatar, save, report }: {
-    disabled: boolean;
-    avatar?: string;
-    save(change: Appearance): void;
-    report(error: unknown): void;
-}) {
-    const appearance = useAppearance();
-    const [colors, setColors] = React.useState<ProfileColors>(appearance?.saved.colors ?? [0x5865f2, 0xeb459e]);
-    const [importing, setImporting] = React.useState<ProfileImageSlot>();
-    React.useEffect(() => {
-        if (appearance?.saved.colors) setColors(appearance.saved.colors);
-    }, [appearance?.saved.colors]);
-    async function importImage(slot: ProfileImageSlot, file?: File) {
-        if (!file) return;
-        setImporting(slot);
-        try { save({ [slot]: await readProfileImage(file) }); }
-        catch (error) { report(error); }
-        finally { setImporting(undefined); }
-    }
-    const blocked = disabled || !!importing;
-    return <details className="vc-lad-appearance">
-        <summary>Profile appearance</summary>
-        <div className="vc-lad-appearance-content">
-            <div className="vc-lad-appearance-sample" aria-label="Profile preview"
-                style={{ backgroundImage: "linear-gradient(180deg," + hexColor(colors[0]) + "," + hexColor(colors[1]) + ")" }}>
-                {appearance?.banner && <img className="vc-lad-appearance-banner" alt=""
-                    src={AccessibilityStore.useReducedMotion ? appearance.banner.staticUrl : appearance.banner.animatedUrl ?? appearance.banner.staticUrl} />}
-                {(appearance?.avatar || avatar) && <img className="vc-lad-appearance-avatar" alt=""
-                    src={(AccessibilityStore.useReducedMotion ? appearance?.avatar?.staticUrl : appearance?.avatar?.animatedUrl)
-                        ?? appearance?.avatar?.staticUrl ?? avatar} />}
-            </div>
-            {(["avatar", "banner"] as const).map(slot => <div key={slot} className="vc-lad-appearance-row">
-                <label>{slot === "avatar" ? "Avatar" : "Banner"}
-                    <input type="file" accept=".png,.apng,.gif,.jpg,.jpeg" disabled={blocked}
-                        onChange={event => {
-                            const file = event.currentTarget.files?.[0];
-                            event.currentTarget.value = "";
-                            void importImage(slot, file);
-                        }} />
-                </label>
-                {appearance?.saved[slot] && <Button variant="secondary" size="small" disabled={blocked} onClick={() => save({ [slot]: undefined })}>
-                    Reset
-                </Button>}
-            </div>)}
-            <div className="vc-lad-appearance-colors">
-                {(["Primary", "Accent"] as const).map((label, index) => <label key={label}>{label}
-                    <input aria-label={label + " profile color"} type="color" value={hexColor(colors[index])} disabled={blocked}
-                        onChange={event => {
-                            const value = Number.parseInt(event.currentTarget.value.slice(1), 16);
-                            setColors(current => index === 0 ? [value, current[1]] : [current[0], value]);
-                        }} />
-                </label>)}
-            </div>
-            <div className="vc-lad-actions">
-                <Button size="small" disabled={blocked || colors.every((color, i) => color === appearance?.saved.colors?.[i])}
-                    onClick={() => save({ colors })}>Apply colors</Button>
-                {appearance?.saved.colors && <Button variant="secondary" size="small" disabled={blocked}
-                    onClick={() => save({ colors: undefined })}>Reset colors</Button>}
-            </div>
-        </div>
-    </details>;
-}
-
 export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boolean; onClose?: () => void; }) {
     const user = UserStore.getCurrentUser();
     const userId = user?.id;
@@ -394,7 +330,7 @@ export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boole
     const history = useHistory(userId);
     const syncing = useSyncStatus().share;
     const [undo, setUndo] = React.useState<UndoLook>();
-    const [mode, setMode] = React.useState<"avatar" | "name">("avatar");
+    const [mode, setMode] = React.useState<"avatar" | "appearance" | "name">("avatar");
     const [draft, setDraft] = React.useState<PendingChoice>();
     const [search, setSearch] = React.useState("");
     const [importOpen, setImportOpen] = React.useState(false);
@@ -406,7 +342,7 @@ export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boole
     const [catalogRetry, setCatalogRetry] = React.useState(0);
     const [nativeTiles, setNativeTiles] = React.useState(() => !!DecorationGridItem);
 
-    const hasOverrides = !!active || !!nameStyle || !!Object.keys(equipped ?? {}).length || !!(appearance?.saved.avatar || appearance?.saved.banner || appearance?.saved.colors);
+    const hasOverrides = !!active || !!nameStyle || !!Object.keys(equipped ?? {}).length || !!(appearance?.saved.avatar || appearance?.saved.banner || appearance?.saved.background || appearance?.saved.colors);
     const canUndo = !!undo && undo.userId === userId && !hasOverrides;
     const disabled = busy || !userId;
     const avatar = user ? IconUtils.getUserAvatarURL(user, false, 256) : undefined;
@@ -530,16 +466,13 @@ export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boole
         {showTitle && <h2 className="vc-lad-title">Local Wardrobe</h2>}
         <div className="vc-lad-wardrobe-heading">
             <nav className="vc-lad-tabs" aria-label="Wardrobe sections">
-                {([["avatar", "Avatar"], ["name", "Display Name"]] as const).map(([id, label]) =>
+                {([["avatar", "Avatar"], ["appearance", "Profile appearance"], ["name", "Display Name"]] as const).map(([id, label]) =>
                     <button className="vc-lad-tab" key={id} type="button" disabled={busy} aria-pressed={mode === id}
                         onClick={() => { setMode(id); setStatus(""); setError(""); }}>{label}</button>)}
             </nav>
             <p className="vc-lad-secondary-text">{syncing ? "Look sharing on" : "Look sharing off"}</p>
         </div>
         {mode === "avatar" ? <>
-            <ProfileAppearanceEditor key={userId} disabled={disabled} avatar={avatar}
-                save={change => userId && void run(() => setAppearance(userId, change), "")}
-                report={error => setError(errorMessage(error))} />
             <div className="vc-lad-picker">
                 <div className="vc-lad-picker-browser">
                     <input className="vc-lad-search" aria-label="Search cosmetics" type="search" placeholder="Search cosmetics"
@@ -596,7 +529,11 @@ export function WardrobePanel({ showTitle = true, onClose }: { showTitle?: boole
                         void run(() => setFavorite(userId, item, favorite), favorite ? "Added to favorites." : "Removed from favorites.");
                     }} />
             </div>
-        </> : <NameStyleEditor userId={userId} name={user?.globalName || user?.username || "Display Name"} saved={nameStyle} disabled={busy}
+        </> : mode === "appearance" ? <ProfileAppearanceEditor key={userId} disabled={disabled} avatar={avatar}
+            name={user?.globalName || user?.username || "Your profile"}
+            save={change => userId && void run(() => setAppearance(userId, change), "")}
+            report={error => setError(errorMessage(error))} />
+            : <NameStyleEditor userId={userId} name={user?.globalName || user?.username || "Display Name"} saved={nameStyle} disabled={busy}
             update={style => userId && void run(() => setLocalNameStyle(userId, style), "")} />}
         {error && <p className="vc-lad-error" role="alert">{error}</p>}
         {(busy || status) && <p className="vc-lad-muted" role="status">{busy ? "Updating wardrobe…" : status}</p>}

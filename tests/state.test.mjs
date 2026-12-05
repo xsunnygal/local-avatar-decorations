@@ -15,7 +15,7 @@ registerHooks({
         const replacements = {
             "@main/settings": "data:text/javascript,export const NativeSettings = { get store() { return globalThis.testNativeSettings.store; } }",
             "@api/DataStore": "data:text/javascript,export const { get, set, del, update } = globalThis.testDataStore",
-            "@webpack/common": "data:text/javascript,export const { React, UserStore } = globalThis.testWebpack",
+            "@webpack/common": "data:text/javascript,export const { AccessibilityStore, React, UserStore } = globalThis.testWebpack",
             "./assets": new URL("../src/userplugins/localAvatarDecorations/assets.ts", import.meta.url).href,
             "./decor": new URL("../src/userplugins/localAvatarDecorations/decor.ts", import.meta.url).href,
             "./state": new URL("../src/userplugins/localAvatarDecorations/state.ts", import.meta.url).href,
@@ -24,6 +24,7 @@ registerHooks({
             "./relayProtocol": new URL("../src/userplugins/localAvatarDecorations/relayProtocol.ts", import.meta.url).href,
             "./relayImages": new URL("../src/userplugins/localAvatarDecorations/relayImages.ts", import.meta.url).href,
             "./history": new URL("../src/userplugins/localAvatarDecorations/history.ts", import.meta.url).href,
+            "./profileSurface": new URL("../src/userplugins/localAvatarDecorations/profileSurface.ts", import.meta.url).href,
             "./appearance": new URL("../src/userplugins/localAvatarDecorations/appearance.ts", import.meta.url).href,
             "./wearables": new URL("../src/userplugins/localAvatarDecorations/wearables.ts", import.meta.url).href,
             "./nameStyles": new URL("../src/userplugins/localAvatarDecorations/nameStyles.ts", import.meta.url).href
@@ -43,6 +44,7 @@ globalThis.testDataStore = {
     update: async (key, fn) => { db.set(key, structuredClone(fn(db.get(key)))); }
 };
 globalThis.testWebpack = {
+    AccessibilityStore: { useReducedMotion: false },
     React: { useSyncExternalStore: (_subscribe, get) => get(), useMemo: fn => fn() },
     UserStore: { getCurrentUser: () => userId && { id: userId } }
 };
@@ -391,7 +393,7 @@ test("sync is opt-in and connects local avatars to an authenticated relay", asyn
 test("full looks publish and render all cosmetics, then clear without touching Discord", async t => {
     const { createRelay, digestKey } = await import("../relay/server.mjs");
     const { relayFetch } = await import("./relay-wire.mjs");
-    const { packLook, parseFullLook } = await import("../src/userplugins/localAvatarDecorations/relayProtocol.ts");
+    const { packLook, parseFullLook, gradientColors } = await import("../src/userplugins/localAvatarDecorations/relayProtocol.ts");
     const sync = await import("../src/userplugins/localAvatarDecorations/relayClient.ts");
     const media = await import("../src/userplugins/localAvatarDecorations/appearance.ts");
     const wearables = await import("../src/userplugins/localAvatarDecorations/wearables.ts");
@@ -430,13 +432,15 @@ test("full looks publish and render all cosmetics, then clear without touching D
     const frame = { type: 3, skuId: "1220513974750806113", innerWidth: 340,
         layers: [{ id: "art_01", anchor: "top", order: "front", type: "staple" }] };
     const style = { fontId: 8, effectId: 2, colors: [0xffffff, 0xab00ef] };
-    const colors = [0x5865f2, 0xeb459e];
+    const gradient = { angle: 132, stops: [{ at: 0, color: 0x5865f2 }, { at: 40, color: 0x33ff99 }, { at: 100, color: 0xeb459e }] };
+    const colors = gradientColors(gradient);
+    const backgroundShade = 35;
     const gif = new Blob([Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64")]);
-    const files = { avatar: gif, banner: gif, decoration: new Blob([png]) };
-    const look = parseFullLook({ avatar: true, banner: true, decoration: { kind: "file" }, colors, nameStyle: style,
+    const files = { avatar: gif, banner: gif, background: gif, decoration: new Blob([png]) };
+    const look = parseFullLook({ avatar: true, banner: true, decoration: { kind: "file" }, background: true, gradient, backgroundShade, nameStyle: style,
         equipped: { 1: effect, 2: nameplate, 3: frame } });
     const peerHeaders = { Authorization: "Bearer " + peerKey };
-    assert.equal((await send(origin + "/v2/me", {
+    assert.equal((await send(origin + "/v3/me", {
         method: "POST", headers: { ...peerHeaders, "Content-Type": "application/octet-stream" }, body: packLook(look, files)
     })).status, 200);
 
@@ -444,11 +448,24 @@ test("full looks publish and render all cosmetics, then clear without touching D
     state.start();
     await Promise.all([state.loadCurrent(), media.loadAppearance(), wearables.loadLocalWearables(), names.loadLocalNameStyle()]);
     await sync.connectRelay(origin, ownKey);
-    await until(() => !!media.useProfileImage(peerId, "banner", true) && !!state.useAvatarSources({ id: peerId }));
+    await until(() => !!media.useProfileImage(peerId, "background", true) && !!media.useProfileImage(peerId, "banner", true) && !!state.useAvatarSources({ id: peerId }));
     assert.match(media.useProfileImage(peerId, "avatar", true), /^data:image\/gif/);
     assert.match(media.useProfileImage(peerId, "avatar", false), /^data:image\/png/);
     assert.match(media.useProfileImage(peerId, "banner", true), /^data:image\/gif/);
     assert.deepEqual(names.useRenderedNameStyle(peerId), style);
+    const surface = media.useProfileSurfaceStyle(peerId);
+    assert.match(surface.backgroundImage, /linear-gradient\(132deg,#5865f266 0%,#33ff9966 40%,#eb459e66 100%\)/);
+    assert.match(surface.backgroundImage, /url\("data:image\/gif/);
+    assert.doesNotMatch(media.useProfileSurfaceStyle(peerId, null).backgroundImage, /132deg/);
+    globalThis.testWebpack.AccessibilityStore.useReducedMotion = true;
+    assert.match(media.useProfileSurfaceStyle(peerId).backgroundImage, /url\("data:image\/png/);
+    globalThis.testWebpack.AccessibilityStore.useReducedMotion = false;
+    const projected = await send(origin + "/v2/looks", { headers: peerHeaders }).then(response => response.json());
+    const previousShape = projected.looks.find(x => x.userId === peerId).look;
+    assert.deepEqual(previousShape.colors, colors);
+    assert.equal(previousShape.gradient, undefined);
+    assert.equal(previousShape.background, undefined);
+    assert.equal((await send(origin + "/v2/art/" + peerId + "/" + projected.looks[0].revision + "/background", { headers: peerHeaders })).status, 404);
     assert.equal(wearables.useLocalNameplate({ id: peerId }).palette, "pink");
     class NativeProfile {
         get primaryColor() { return this.themeColors?.[0]; }
@@ -465,11 +482,11 @@ test("full looks publish and render all cosmetics, then clear without touching D
     assert.equal(wearables.getLocalProfileItem(rendered.profileFrame.skuId).skuId, frame.skuId);
 
     await sync.changeRelaySharing(true);
-    await media.setAppearance(ownId, { avatar: gif, banner: gif, colors });
+    await media.setAppearance(ownId, { avatar: gif, banner: gif, background: gif, gradient, backgroundShade });
     await names.setLocalNameStyle(ownId, style);
     await Promise.all([effect, nameplate, frame].map(item => wearables.setLocalWearable(ownId, item.type, item)));
     await state.setSelection(ownId, { version: 1, kind: "local", filename: "shared.png", image: files.decoration });
-    const snapshot = () => send(origin + "/v2/looks", { headers: peerHeaders }).then(r => r.json());
+    const snapshot = () => send(origin + "/v3/looks", { headers: peerHeaders }).then(r => r.json());
     const ownLook = async () => (await snapshot()).looks.find(x => x.userId === ownId)?.look;
     await until(async () => !!(await ownLook())?.decoration);
     assert.deepEqual(await ownLook(), look);
@@ -481,6 +498,7 @@ test("full looks publish and render all cosmetics, then clear without touching D
     assert.match(media.useProfileImage(ownId, "banner", false), /^data:image\/png/);
     await wearables.applyLocalLook(ownId);
     assert.equal(media.useProfileImage(ownId, "banner", false), undefined);
+    assert.equal(media.useProfileSurfaceStyle(ownId), undefined);
     await sync.disconnectRelay();
     assert.equal(media.useProfileImage(peerId, "banner", false), undefined);
     assert.equal(names.useRenderedNameStyle(peerId), undefined);
@@ -619,7 +637,7 @@ test("the approved Vesktop bridge syncs a signed plain HTTP look without exposin
 
     await assert.rejects(requestHttpRelay(bridgeEvent, { origin, method: "GET", path: "//example.com" }), /Invalid relay route/);
     await assert.rejects(requestHttpRelay(bridgeEvent, { origin: "http://127.0.0.1:8123", method: "GET", path: "/v1/info" }), /not approved/);
-    await assert.rejects(requestHttpRelay(bridgeEvent, { origin, method: "GET", path: "/v2/looks", key: ownId + "." + "a".repeat(64) }), /signed credential/);
+    await assert.rejects(requestHttpRelay(bridgeEvent, { origin, method: "GET", path: "/v3/looks", key: ownId + "." + "a".repeat(64) }), /signed credential/);
     await assert.rejects(requestHttpRelay({ senderFrame: { url: "https://evil.example/", parent: null } },
         { origin, method: "GET", path: "/v1/info" }), /Unexpected Discord frame/);
 
@@ -627,7 +645,7 @@ test("the approved Vesktop bridge syncs a signed plain HTTP look without exposin
     state.start();
     await state.loadCurrent();
     await media.loadAppearance();
-    await media.setAppearance(ownId, { banner: new Blob([png]), colors: [0x345678, 0xabcdef] });
+    await media.setAppearance(ownId, { background: new Blob([png]), colors: [0x345678, 0xabcdef] });
     await state.setSelection(ownId, { version: 1, kind: "local", filename: "shared.png", image: new Blob([png]) });
     assert.equal(await sync.inspectRelay(origin), "discord");
     const pair = await sync.beginRelayVerification(origin);
@@ -638,10 +656,10 @@ test("the approved Vesktop bridge syncs a signed plain HTTP look without exposin
         state: new URL(pair.authorizeUrl).searchParams.get("state") });
     assert.equal((await relayFetch(server)(origin + "/oauth/discord/callback?" + query)).status, 200);
     assert.equal(await sync.claimRelayVerification(pair, new AbortController().signal), true);
-    for (let i = 0; i < 80 && !posted.some(row => row.path === "/v2/me" && row.status === 200 && row.signed); i++) {
+    for (let i = 0; i < 80 && !posted.some(row => row.path === "/v3/me" && row.status === 200 && row.signed); i++) {
         await new Promise(resolve => setTimeout(resolve, 20));
     }
-    assert.ok(posted.some(row => row.path === "/v2/me" && row.status === 200 && row.signed));
+    assert.ok(posted.some(row => row.path === "/v3/me" && row.status === 200 && row.signed));
     server.emit("close");
     server = createRelay({}, { oauth });
     await sync.disconnectRelay();

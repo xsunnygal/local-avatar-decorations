@@ -403,3 +403,20 @@ test("the rendering-only profile theme guard accepts local colors without changi
     assert.deepEqual(render({ ...native, local: true }), [2, 3]);
     assert.deepEqual(render({ ...native, canEditThemes: true }), [2, 3]);
 });
+
+test("the shared profile surface targets the inner card without changing the banner or frame styles", () => {
+    const patch = patches.find(patch => patch.replacement.replace?.includes("useProfileSurfaceStyle"));
+    const fixture = `function(o){let{user:u,displayProfile:p,themeType:t,pendingThemeColors:q,children:c}=o,s=(0,T.theme)({profile:p}),f={},g={},r=null;return(0,R.jsx)("div",{className:p?.banner&&"has-animated-banner",style:{...s,...f,...g},ref:r,children:(0,R.jsx)("div",{className:C(p,c),children:(0,R.jsx)(T.Body,{children:c})})})}`;
+    const native = { borderColor: "blue" };
+    const surface = { backgroundImage: "linear-gradient(red, blue)" };
+    const render = new Function("R", "T", "C", "plugin", "return (" + patchFixture(fixture, patch) + ")")(
+        { jsx: (node, props) => ({ node, props }) }, { theme: () => native, Body: "native body" },
+        () => "inner", { useProfileSurfaceStyle: (id, pending) => id === "self" && pending === undefined ? surface : undefined }
+    );
+    const profile = render({ user: { id: "self" }, displayProfile: { banner: true } });
+    assert.deepEqual(profile.props.style, native);
+    assert.equal(profile.props.className, "has-animated-banner");
+    assert.equal(profile.props.children.props.style, surface);
+    assert.equal(profile.props.children.props.children.node, "native body");
+    assert.equal(render({ user: { id: "self" }, pendingThemeColors: [1, 2] }).props.children.props.style, undefined);
+});

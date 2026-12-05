@@ -34,6 +34,9 @@ interface Session {
     peerCache: Map<string, { revision: string; look: PeerLook; complete: boolean; }>;
     published?: { local: ReturnType<typeof localSnapshot>; revision: string; };
     full?: boolean;
+    extended?: boolean;
+    nextExtendedProbe?: number;
+    snapshotVersion?: number;
     nextFullProbe?: number;
     unshared?: boolean;
     attempted: boolean;
@@ -223,9 +226,9 @@ export function parseFullSnapshot(value: unknown, self: string): PublishedFullLo
     });
 }
 
-async function fetchFile(s: Session, item: PublishedFullLook, slot: LookSlot, signal: AbortSignal) {
+async function fetchFile(s: Session, item: PublishedFullLook, slot: LookSlot, signal: AbortSignal, version: 1 | 2 | 3) {
     const suffix = item.userId + "/" + item.revision;
-    const path = s.full ? "/v2/art/" + suffix + "/" + slot : "/v1/art/" + suffix;
+    const path = version > 1 ? "/v" + version + "/art/" + suffix + "/" + slot : "/v1/art/" + suffix;
     const response = await request(s.config, path, "GET", { signal });
     if (!response.ok) return;
     const file = await limitedBody(response, MAX_IMAGE_BYTES);
@@ -249,6 +252,18 @@ function refreshPeerSources(s: Session) {
 }
 
 async function receive(s: Session) {
+    if (s.extended !== false || Date.now() >= (s.nextExtendedProbe ?? 0)) {
+        const response = await request(s.config, "/v3/looks", "GET", { signal: s.cancel.signal });
+        if (response.status !== 404) {
+            if (response.ok) {
+                if (s.extended === false || s.full === false) { s.published = undefined; s.dirty = true; }
+                s.extended = s.full = true;
+            }
+            return receiveResponse(s, response, 3);
+        }
+        s.extended = false;
+        s.nextExtendedProbe = Date.now() + RELAY_LEASE_MS;
+    }
     let response: Response;
     if (s.full !== false || Date.now() >= (s.nextFullProbe ?? 0)) {
         response = await request(s.config, "/v2/looks", "GET", { signal: s.cancel.signal });
@@ -258,23 +273,28 @@ async function receive(s: Session) {
                 if (s.full === false) { s.published = undefined; s.dirty = true; }
                 s.full = true;
             }
-            return receiveResponse(s, response, true);
+            return receiveResponse(s, response, 2);
         }
     }
     response = await request(s.config, "/v1/looks", "GET", { signal: s.cancel.signal });
-    return receiveResponse(s, response, false);
+    return receiveResponse(s, response, 1);
 }
 
-async function receiveResponse(s: Session, response: Response, full: boolean) {
+async function receiveResponse(s: Session, response: Response, version: 1 | 2 | 3) {
     if (response.status === 401 || response.status === 428) {
         s.lastSnapshot = 0;
         throw new Error("Relay key rejected.");
     }
     if (!response.ok) throw new Error("Relay unavailable.");
+    const full = version > 1;
     const json = JSON.parse(await (await limitedBody(response, full ? FULL_SNAPSHOT_BYTES : RELAY_SNAPSHOT_BYTES)).text());
     const entries: PublishedFullLook[] = full ? parseFullSnapshot(json, s.userId)
         : parseRelaySnapshot(json, s.userId).map(item => ({ ...item, look: { decoration: item.look } }));
     if (!active(s)) return;
+    if (s.snapshotVersion !== version) {
+        s.peerCache.clear();
+        s.snapshotVersion = version;
+    }
     s.lastSnapshot = Date.now();
     const revisions = new Map(entries.map(({ userId, revision }) => [userId, revision] as const));
     for (const [id, item] of s.peerCache) {
@@ -286,8 +306,8 @@ async function receiveResponse(s: Session, response: Response, full: boolean) {
         let cached = s.peerCache.get(userId);
         if (cached?.complete) continue;
         if (!cached) {
-            const { decoration, colors, equipped, nameStyle } = look;
-            cached = { revision, complete: false, look: { revision, colors, equipped, nameStyle,
+            const { decoration, colors, gradient, backgroundShade, equipped, nameStyle } = look;
+            cached = { revision, complete: false, look: { revision, colors, gradient, backgroundShade, equipped, nameStyle,
                 decoration: decoration && decoration.kind !== "file" ? cdnSources(decoration) : undefined } };
             s.peerCache.set(userId, cached);
         }
@@ -303,7 +323,7 @@ async function receiveResponse(s: Session, response: Response, full: boolean) {
         while (cursor < imageJobs.length && !signal.aborted && active(s)) {
             const { entry, slot } = imageJobs[cursor++];
             try {
-                const sources = await fetchFile(s, entry, slot, signal);
+                const sources = await fetchFile(s, entry, slot, signal, version);
                 const cached = s.peerCache.get(entry.userId);
                 if (sources && active(s) && cached?.revision === entry.revision) {
                     cached.look = { ...cached.look, [slot]: sources };
@@ -357,7 +377,7 @@ async function publish(s: Session) {
     const local = localSnapshot();
     const [activeDecoration, appearance, equipped, nameStyle] = local;
     const selection = activeDecoration?.selection;
-    const hasExtra = !!(appearance?.avatar || appearance?.banner || appearance?.colors || nameStyle || Object.keys(equipped ?? {}).length);
+    const hasExtra = !!(appearance?.avatar || appearance?.banner || appearance?.background || appearance?.colors || nameStyle || Object.keys(equipped ?? {}).length);
     if (!selection && !hasExtra || s.full === false && (!selection || selection.kind === "gallery")) {
         if (s.attempted) {
             if (!await withdraw(s.config, s.cancel.signal)) throw new Error("Couldn't clear the shared look.");
@@ -394,13 +414,30 @@ async function publish(s: Session) {
     if (s.full !== false && (hasExtra || selection?.kind === "gallery")) {
         if (appearance?.avatar) files.avatar = await validatedImage(appearance.avatar);
         if (appearance?.banner) files.banner = await validatedImage(appearance.banner);
-        const look = parseFullLook({ decoration, avatar: files.avatar ? true : undefined, banner: files.banner ? true : undefined,
-            colors: appearance?.colors, equipped, nameStyle });
-        if (!look) throw new Error("Invalid shared look.");
-        if (!active(s)) return;
-        response = await send("/v2/me", packLook(look, files), "application/octet-stream");
-        if (response.status === 404) { s.full = false; s.nextFullProbe = Date.now() + RELAY_LEASE_MS; response = undefined; }
-        else if (response.ok) s.full = true;
+        const base = { decoration, avatar: files.avatar ? true : undefined, banner: files.banner ? true : undefined,
+            colors: appearance?.colors, equipped, nameStyle };
+        if (s.extended !== false && (appearance?.background || appearance?.gradient)) {
+            if (appearance.background) files.background = await validatedImage(appearance.background);
+            const look = parseFullLook({ ...base, gradient: appearance.gradient, background: files.background ? true : undefined,
+                backgroundShade: appearance.backgroundShade });
+            if (!look) throw new Error("Invalid shared profile surface.");
+            if (!active(s)) return;
+            response = await send("/v3/me", packLook(look, files), "application/octet-stream");
+            if (response.status === 404) {
+                s.extended = false;
+                s.nextExtendedProbe = Date.now() + RELAY_LEASE_MS;
+                response = undefined;
+                delete files.background;
+            } else if (response.ok) s.extended = s.full = true;
+        }
+        if (!response && (decoration || base.avatar || base.banner || base.colors || nameStyle || Object.keys(equipped ?? {}).length)) {
+            const look = parseFullLook(base);
+            if (!look) throw new Error("Invalid shared look.");
+            if (!active(s)) return;
+            response = await send("/v2/me", packLook(look, files), "application/octet-stream");
+            if (response.status === 404) { s.full = false; s.nextFullProbe = Date.now() + RELAY_LEASE_MS; response = undefined; }
+            else if (response.ok) s.full = true;
+        }
     }
     if (!response) {
         if (selection?.kind === "gallery" || !decoration) {
@@ -451,6 +488,8 @@ async function cycle(s: Session) {
 
         setStatus({ origin: s.config.origin, share: s.config.share, peers: s.peerCache.size,
             detail: detail ?? (s.full === false ? "Update the relay to share your whole look." :
+                s.extended === false && s.config.share && (getAppearance()?.saved.gradient || getAppearance()?.saved.background)
+                    ? "Update the relay to share custom backgrounds and full gradients." :
                 s.unshared ? "Gallery art couldn’t be downloaded. The rest of your look is shared." : undefined) });
     }
 }

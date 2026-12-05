@@ -123,5 +123,13 @@ export const patches = [
             match: /!(\i)\?\.canEditThemes&&!\i(?=\)return\{theme:\i,primaryColor:null,secondaryColor:null\})/,
             replace: "$&&&!$self.hasLocalProfileTheme($1)"
         }
+    },
+    {
+        find: "has-animated-banner",
+        replacement: {
+            // Decorate the shared profile shell's inner surface, not the banner or frame.
+            match: /(?<=\{user:(\i),displayProfile:\i,[^{};]{1,450}pendingThemeColors:(\i)[^{};]{1,340}\}=\i,[^;]{1,1800};return[\s\S]{1,380}style:\{\.\.\.\i,\.\.\.\i[^}]{0,80}\}[^{};]{0,160}children:\(0,\i\.jsx\)\("div",\{className:[^{};]{1,140}?)(?=,children:\(0,\i\.jsx\))/,
+            replace: ",style:$self.useProfileSurfaceStyle($1?.id,$2)"
+        }
     }
 ];

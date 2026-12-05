@@ -169,3 +169,17 @@ test("full look framing accepts only bounded slots and never accepts arbitrary a
     const extra = new Uint8Array(await packLook({ colors: [1, 2] }, { banner: image }).arrayBuffer());
     assert.equal(unpackLook(extra, 5), undefined);
 });
+
+test("extended profile metadata normalizes numeric stops and rejects URLs or unbounded styles", async () => {
+    const { parseFullLook, parseProfileGradient } = await import("../src/userplugins/localAvatarDecorations/relayProtocol.ts");
+    const gradient = { angle: 37, stops: [{ at: 95, color: 0xff0000 }, { at: 30, color: 0 }, { at: 5, color: 0xffffff }] };
+    const parsed = parseFullLook({ background: true, backgroundShade: 25, gradient });
+    assert.deepEqual(parsed.gradient.stops.map(stop => stop.at), [5, 30, 95]);
+    assert.deepEqual(parsed.colors, [0xffffff, 0xff0000]);
+    assert.equal(parseProfileGradient({ ...gradient, angle: "37deg" }), undefined);
+    assert.equal(parseProfileGradient({ ...gradient, stops: Array(9).fill(gradient.stops[0]) }), undefined);
+    assert.equal(parseProfileGradient({ ...gradient, stops: [{ at: -1, color: 0 }, gradient.stops[0]] }), undefined);
+    assert.equal(parseFullLook({ background: true, backgroundShade: 100 }), undefined);
+    assert.equal(parseFullLook({ gradient, backgroundShade: 50 }), undefined);
+    assert.equal(parseFullLook({ background: "https://example.com/image.png" }), undefined);
+});

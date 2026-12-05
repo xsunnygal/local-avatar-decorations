@@ -161,7 +161,10 @@ export async function applyLocalLook(userId: string, look?: LocalLook) {
     const [cosmetics, nameStyle, appearance] = await Promise.all([
         replaceLocalWearables(userId, look?.equipped ?? {}),
         setLocalNameStyle(userId, look?.nameStyle),
-        setAppearance(userId, { avatar: look?.appearance?.avatar, banner: look?.appearance?.banner, colors: look?.appearance?.colors })
+        setAppearance(userId, {
+            avatar: undefined, banner: undefined, background: undefined, colors: undefined, gradient: undefined, backgroundShade: undefined,
+            ...look?.appearance
+        })
     ]);
     return cosmetics && nameStyle && appearance;
 }

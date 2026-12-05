@@ -3,27 +3,35 @@
  */
 
 import * as DataStore from "@api/DataStore";
-import { React } from "@webpack/common";
+import { AccessibilityStore, React } from "@webpack/common";
 
 import { MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION, readCustomDecoration } from "./assets";
 import type { ImageSources } from "./assets";
-import { isProfileColors } from "./relayProtocol";
-import type { ProfileColors } from "./relayProtocol";
+import { profileSurfaceStyle } from "./profileSurface";
+import { gradientColors, isBackgroundShade, isProfileColors, parseProfileGradient } from "./relayProtocol";
+import type { ProfileColors, ProfileGradient } from "./relayProtocol";
 import { currentUserId, isEnabled, renderSources, urlFor } from "./state";
 import type { Equipped } from "./wearables";
 import type { LocalNameStyle } from "./nameStyles";
 
-export type ProfileImageSlot = "avatar" | "banner";
+const profileImageSlots = ["avatar", "banner", "background"] as const;
+export type ProfileImageSlot = typeof profileImageSlots[number];
 export interface Appearance {
     avatar?: Blob;
     banner?: Blob;
+    background?: Blob;
+    backgroundShade?: number;
+    gradient?: ProfileGradient;
     colors?: ProfileColors;
 }
 export interface PeerLook {
     revision: string;
+    gradient?: ProfileGradient;
+    backgroundShade?: number;
     decoration?: ImageSources;
     avatar?: ImageSources;
     banner?: ImageSources;
+    background?: ImageSources;
     colors?: ProfileColors;
     equipped?: Equipped;
     nameStyle?: LocalNameStyle;
@@ -33,6 +41,7 @@ interface OwnAppearance {
     saved: Appearance;
     avatar?: ImageSources;
     banner?: ImageSources;
+    background?: ImageSources;
 }
 let own: OwnAppearance | undefined;
 let peers = new Map<string, PeerLook>();
@@ -89,6 +98,18 @@ async function sources(image?: Blob) {
     return image ? renderSources({ version: 1, kind: "local", filename: "profile-image", image }, true) : undefined;
 }
 
+export function useProfileSurfaceStyle(userId?: string, pendingColors?: unknown) {
+    const self = useAppearance();
+    const peer = usePeerLook(userId);
+    const local = self?.userId === userId ? self : undefined;
+    const gradient = pendingColors === undefined ? peer?.gradient ?? local?.saved.gradient : undefined;
+    const background = peer?.background ?? local?.background;
+    const shade = peer?.backgroundShade ?? local?.saved.backgroundShade;
+    const reduceMotion = AccessibilityStore?.useReducedMotion;
+    return React.useMemo(() =>
+        profileSurfaceStyle(gradient, background && urlFor(background, !reduceMotion), shade), [gradient, background, shade, reduceMotion]);
+}
+
 export async function readProfileImage(file: Blob) {
     if (file.type !== "image/jpeg" && file.type !== "image/webp") return (await readCustomDecoration(file)).image;
     // Convert JPGs to the same validated format used by the relay. GIF/APNG never go through canvas.
@@ -115,19 +136,34 @@ export async function loadAppearance() {
     const id = currentUserId();
     if (id !== own?.userId) publish();
     if (!id || !isEnabled()) return;
-    try {
-        await writes;
+    const isCurrent = () => ticket === generation && id === currentUserId() && isEnabled();
+    const load = writes.then(async () => {
+        if (!isCurrent()) return;
         const saved = await DataStore.get<Appearance>(keyFor(id)) ?? {};
+        saved.gradient = parseProfileGradient(saved.gradient);
+        if (saved.gradient) saved.colors = gradientColors(saved.gradient);
         if (!isProfileColors(saved.colors)) delete saved.colors;
-        const [avatar, banner] = await Promise.all([
-            sources(saved.avatar).catch(() => { delete saved.avatar; return undefined; }),
-            sources(saved.banner).catch(() => { delete saved.banner; return undefined; })
-        ]);
-        if (ticket === generation && id === currentUserId() && isEnabled()) publish({ userId: id, saved, avatar, banner });
-    } catch (error) {
-        console.warn("[LocalAvatarDecorations]", error);
-    }
+        const loaded = await readMedia(saved, undefined, true);
+        if (!saved.background || !isBackgroundShade(saved.backgroundShade)) delete saved.backgroundShade;
+        if (isCurrent()) publish({ userId: id, saved, ...loaded });
+    });
+    writes = load.catch(error => { console.warn("[LocalAvatarDecorations]", error); });
+    await writes;
 }
+
+async function readMedia(saved: Appearance, old?: OwnAppearance, restoring = false) {
+    const loaded: Partial<Record<ProfileImageSlot, ImageSources>> = {};
+    await Promise.all(profileImageSlots.map(async slot => {
+        try {
+            loaded[slot] = saved[slot] === old?.saved[slot] ? old?.[slot] : await sources(saved[slot]);
+        } catch (error) {
+            if (!restoring) throw error;
+            delete saved[slot];
+        }
+    }));
+    return loaded;
+}
+
 export function setAppearance(id: string, changes: Appearance) {
     const ticket = generation;
     const isCurrent = () => ticket === generation && id === currentUserId() && isEnabled();
@@ -136,14 +172,19 @@ export function setAppearance(id: string, changes: Appearance) {
         const old = own?.userId === id ? own : undefined;
         const saved = { ...old?.saved, ...changes };
         if (saved.colors && !isProfileColors(saved.colors)) throw new Error("Invalid profile colors.");
-        const [avatar, banner] = await Promise.all([
-            saved.avatar === old?.saved.avatar ? old?.avatar : sources(saved.avatar),
-            saved.banner === old?.saved.banner ? old?.banner : sources(saved.banner)
-        ]);
+        if (saved.gradient) {
+            const gradient = parseProfileGradient(saved.gradient);
+            if (!gradient) throw new Error("Invalid profile gradient.");
+            saved.gradient = gradient;
+            saved.colors = gradientColors(gradient);
+        }
+        if (!saved.background) delete saved.backgroundShade;
+        else if (saved.backgroundShade !== undefined && !isBackgroundShade(saved.backgroundShade)) throw new Error("Invalid background dimming.");
+        const loaded = await readMedia(saved, old);
         if (!isCurrent()) return false;
         await DataStore.set(keyFor(id), saved);
         if (!isCurrent()) return false;
-        publish({ userId: id, saved, avatar, banner });
+        publish({ userId: id, saved, ...loaded });
         return true;
     });
     writes = job.catch(() => {});

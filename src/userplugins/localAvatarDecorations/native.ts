@@ -62,18 +62,21 @@ export async function requestHttpRelay(event: IpcMainInvokeEvent, input: RelayRe
 
     const { method, path, key, proof, type, body } = input;
     if (typeof path !== "string") throw new Error("Invalid relay route.");
+    const fullUpload = path === "/v2/me" || path === "/v3/me";
+    const fullSnapshot = path === "/v2/looks" || path === "/v3/looks";
     const art = /^\/v1\/art\/[0-9]{16,22}\/[a-f0-9]{32}$/.test(path) ||
-        /^\/v2\/art\/[0-9]{16,22}\/[a-f0-9]{32}\/(?:decoration|avatar|banner)$/.test(path);
-    const get = method === "GET" && (path === "/v1/info" || path === "/v1/looks" || path === "/v2/looks" || art);
-    const postBody = method === "POST" && (path === "/v1/me" || path === "/v2/me" || path === "/v1/auth/start");
+        /^\/v[23]\/art\/[0-9]{16,22}\/[a-f0-9]{32}\/(?:decoration|avatar|banner)$/.test(path) ||
+        /^\/v3\/art\/[0-9]{16,22}\/[a-f0-9]{32}\/background$/.test(path);
+    const get = method === "GET" && (path === "/v1/info" || path === "/v1/looks" || fullSnapshot || art);
+    const postBody = method === "POST" && (path === "/v1/me" || fullUpload || path === "/v1/auth/start");
     const postEmpty = method === "POST" && (path === "/v1/me/clear" || /^\/v1\/me\/[a-f0-9]{32}$/.test(path) ||
         path === "/v1/auth/claim" || path === "/v1/auth/logout");
     if (!get && !postBody && !postEmpty) throw new Error("Invalid relay route.");
     if (postBody) {
-        const max = path === "/v1/auth/start" ? 512 : path === "/v2/me" ? 4 + FULL_LOOK_JSON_BYTES + FULL_LOOK_SLOTS.length * MAX_IMAGE_BYTES
+        const max = path === "/v1/auth/start" ? 512 : fullUpload ? 4 + FULL_LOOK_JSON_BYTES + (FULL_LOOK_SLOTS.length - (path === "/v3/me" ? 0 : 1)) * MAX_IMAGE_BYTES
             : type === "application/json" ? 2048 : MAX_IMAGE_BYTES;
         if (!(body instanceof ArrayBuffer) || !body.byteLength || body.byteLength > max ||
-            !(path !== "/v2/me" && type === "application/json" || (path === "/v1/me" || path === "/v2/me") && type === "application/octet-stream")) {
+            !(!fullUpload && type === "application/json" || (path === "/v1/me" || fullUpload) && type === "application/octet-stream")) {
             throw new Error("Invalid relay payload.");
         }
     } else if (body !== undefined || type !== undefined) throw new Error("Unexpected relay payload.");
@@ -92,7 +95,7 @@ export async function requestHttpRelay(event: IpcMainInvokeEvent, input: RelayRe
     const response = destination !== input.origin
         ? await fetchPinnedHttp(destination + path, method, { ...headers, Host: host }, signal, body)
         : await fetch(destination + path, { method, body, redirect: "error", credentials: "omit", cache: "no-store", signal, headers });
-    const limit = art ? MAX_IMAGE_BYTES : path === "/v2/looks" ? FULL_SNAPSHOT_BYTES : RELAY_SNAPSHOT_BYTES;
+    const limit = art ? MAX_IMAGE_BYTES : fullSnapshot ? FULL_SNAPSHOT_BYTES : RELAY_SNAPSHOT_BYTES;
     return boundedResponse(response, limit);
 }
 
