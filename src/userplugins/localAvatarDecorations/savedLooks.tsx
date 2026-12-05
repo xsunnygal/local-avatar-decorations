@@ -19,6 +19,8 @@ interface Props {
 
 export const SavedLooks = ErrorBoundary.wrap(function SavedLooks({ entries, disabled, save, load, remove }: Props) {
     const [name, setName] = React.useState("");
+    const [naming, setNaming] = React.useState(false);
+    const nameInput = React.useRef<HTMLInputElement>(null);
     const dropdown = React.useRef<HTMLDetailsElement>(null);
     const trigger = React.useRef<HTMLElement>(null);
 
@@ -31,7 +33,11 @@ export const SavedLooks = ErrorBoundary.wrap(function SavedLooks({ entries, disa
         return () => document.removeEventListener("pointerdown", closeOutside);
     }, []);
 
-    return <details className="vc-lad-saved-looks" ref={dropdown} onKeyDown={event => {
+    React.useEffect(() => { if (naming) nameInput.current?.focus(); }, [naming]);
+
+    return <details className="vc-lad-saved-looks" ref={dropdown} onToggle={event => {
+        if (!event.currentTarget.open) { setNaming(false); setName(""); }
+    }} onKeyDown={event => {
         if (event.key !== "Escape" || !dropdown.current?.open) return;
         event.stopPropagation();
         dropdown.current.open = false;
@@ -39,15 +45,6 @@ export const SavedLooks = ErrorBoundary.wrap(function SavedLooks({ entries, disa
     }}>
         <summary ref={trigger}>Saved looks</summary>
         <div className="vc-lad-saved-look-menu">
-            <form className="vc-lad-save-look" onSubmit={event => {
-                event.preventDefault();
-                if (disabled || !name.trim()) return;
-                void save(name).then(ok => { if (ok) setName(""); });
-            }}>
-                <input aria-label="Look name" placeholder="Look name" value={name} maxLength={MAX_PRESET_NAME} disabled={disabled}
-                    onChange={event => setName(event.currentTarget.value)} />
-                <Button type="submit" size="small" disabled={disabled || !name.trim()}>Save</Button>
-            </form>
             {entries.length ? <ul>
                 {entries.map(entry => <li key={entry.id}>
                     <button className="vc-lad-load-look" type="button" disabled={disabled} title={"Load " + entry.name}
@@ -60,6 +57,18 @@ export const SavedLooks = ErrorBoundary.wrap(function SavedLooks({ entries, disa
                         aria-label={"Delete " + entry.name} onClick={() => remove(entry)}>×</button>
                 </li>)}
             </ul> : <p className="vc-lad-muted">No saved looks yet.</p>}
+            {naming ? <form className="vc-lad-save-look" onSubmit={event => {
+                event.preventDefault();
+                if (disabled || !name.trim()) return;
+                void save(name).then(ok => { if (ok) { setName(""); setNaming(false); } });
+            }}>
+                <input ref={nameInput} aria-label="Look name" placeholder="Look name" value={name} maxLength={MAX_PRESET_NAME}
+                    disabled={disabled} onChange={event => setName(event.currentTarget.value)} />
+                <Button type="submit" size="small" disabled={disabled || !name.trim()}>Save</Button>
+                <button className="vc-lad-delete-look" type="button" aria-label="Cancel saving" disabled={disabled}
+                    onClick={() => { setNaming(false); setName(""); }}>×</button>
+            </form> : <button className="vc-lad-load-look" type="button" disabled={disabled}
+                onClick={() => setNaming(true)}>Save current look…</button>}
         </div>
     </details>;
 }, { noop: true });

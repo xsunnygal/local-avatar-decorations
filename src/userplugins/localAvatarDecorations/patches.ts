@@ -136,7 +136,7 @@ export const patches = [
         replacement: {
             // The full modal has a separate, opaque identity card on its left.
             match: /(?<=\b\i=\{user:(\i),displayProfile:\i,[^{};]{1,330}avatarOverride:\i\},[^;]{1,400};return\(0,\i\.jsxs\)\("main",\{className:[^{};]{1,140}?,ref:\i,"aria-busy":\i)(?=,children:\[\(0,\i\.jsxs\)\("div",\{className:\i\.profileHeader,)/,
-            replace: ",...$self.useProfileSurfaceProps($1?.id)"
+            replace: ',...$self.useProfileSurfaceProps($1?.id),"data-vc-lad-profile-card":""'
         }
     },
     {

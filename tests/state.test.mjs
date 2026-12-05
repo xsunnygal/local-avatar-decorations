@@ -1026,3 +1026,26 @@ test("gallery downloads retry with a delay while a partial look stays shared", a
     assert.equal(galleryFetches, 2);
     assert.deepEqual((await visible()).look.colors, [1, 2]);
 });
+
+test("linked appearance marks only the full profile as a shared surface", async t => {
+    const media = await import("../src/userplugins/localAvatarDecorations/appearance.ts");
+    const id = "linked-profile-surfaces";
+    userId = id;
+    state.start();
+    t.after(() => { media.clearAppearance(); state.stop(); });
+    await media.loadAppearance();
+    const modal = "theme-dark custom-user-profile-theme user-profile-modal-v2";
+    const card = "theme-dark custom-user-profile-theme user-profile-popout";
+    const stops = [{ at: 0, color: 0x112233 }, { at: 100, color: 0xaabbcc }];
+    assert.equal(media.useProfileSurfaceProps(id, undefined, modal)["data-vc-lad-shared-surface"], undefined);
+    await media.setAppearance(id, { gradient: { angle: 90, stops }, background: new Blob([png]) });
+    const fullSurface = media.useProfileSurfaceProps(id, undefined, modal);
+    assert.equal(fullSurface["data-vc-lad-shared-surface"], "");
+    assert.match(fullSurface.style.backgroundImage, /linear-gradient\(90deg,.*url\("data:image\/png/);
+    assert.equal(media.useProfileSurfaceProps(id, undefined, card)["data-vc-lad-shared-surface"], undefined);
+    assert.equal(media.useProfileSurfaceProps(id, null, modal)["data-vc-lad-shared-surface"], undefined);
+    await media.setAppearance(id, { splitProfileGradients: true, fullProfileGradient: { angle: 45, stops } });
+    assert.equal(media.useProfileSurfaceProps(id, undefined, modal)["data-vc-lad-shared-surface"], undefined);
+    assert.match(media.useProfileSurfaceProps(id, undefined, modal).style.backgroundImage, /45deg/);
+    assert.match(media.useProfileSurfaceProps(id, undefined, card).style.backgroundImage, /90deg/);
+});

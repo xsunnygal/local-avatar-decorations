@@ -435,6 +435,7 @@ test("modal identity card and banner fill patches keep the header geometry intac
     const rendered = renderCard({ user: { id: "self" }, ref: "keep-ref" });
     assert.equal(rendered.props.ref, "keep-ref");
     assert.equal(rendered.props["data-vc-lad-painted"], "self");
+    assert.equal(rendered.props["data-vc-lad-profile-card"], "");
     assert.deepEqual(rendered.props.children[0].props.children, ["avatar"]);
     const renderBanner = new Function("R", "C", "plugin", "return (" + patchFixture(bannerFixture, banner) + ")")(R, () => "fill", {});
     assert.equal(renderBanner({ color: "red" }).props.children.props["data-vc-lad-banner-fill"], "");

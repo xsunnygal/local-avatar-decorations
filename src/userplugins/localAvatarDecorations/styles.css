@@ -770,6 +770,12 @@
     background: none !important;
 }
 
+/* In linked mode the modal paints the entire surface, including under its left card. */
+[data-vc-lad-shared-surface] [data-vc-lad-profile-card],
+[data-vc-lad-shared-surface] [data-vc-lad-profile-card]::before {
+    background: transparent !important;
+}
+
 [data-vc-lad-hide-banner] [data-vc-lad-banner-fill] {
     visibility: hidden;
 }

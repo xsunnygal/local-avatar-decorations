@@ -131,15 +131,17 @@ export function useProfileSurfaceProps(userId?: string, pendingColors?: unknown,
     const shade = appearance?.backgroundShade;
     const hidden = appearance?.bannerHidden === true;
     const neutralFull = full && appearance?.splitProfileGradients && !gradient && pendingColors === undefined;
+    const sharedSurface = full && !appearance?.splitProfileGradients && pendingColors === undefined && !!(gradient || background);
     return React.useMemo(() => {
         const style = profileSurfaceStyle(gradient, background, shade) ??
             (neutralFull ? { backgroundImage: "none", backgroundColor: "var(--background-surface-high)" } : undefined);
         return {
             style,
             "data-vc-lad-painted": style ? "" : undefined,
+            "data-vc-lad-shared-surface": sharedSurface ? "" : undefined,
             "data-vc-lad-hide-banner": hidden ? "" : undefined
         };
-    }, [gradient, background, shade, hidden, neutralFull]);
+    }, [gradient, background, shade, hidden, neutralFull, sharedSurface]);
 }
 
 export async function readProfileImage(file: Blob) {

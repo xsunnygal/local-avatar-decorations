@@ -4,7 +4,7 @@ A Vencord user plugin that displays Shop cosmetics for your own account on this 
 
 ## Quick install on Vesktop
 
-1. Download `local-avatar-decorations-vesktop.zip` from **Releases** and extract it to a permanent folder. This is a custom Vencord build for Vesktop, not a standalone app.
+1. Download the packaged `local-avatar-decorations.zip` and extract it to a permanent folder. The same ZIP includes the custom Vencord build, plugin source, and relay. GitHub’s automatically generated **Source code (zip)** does not include the build.
 2. In **Vesktop Settings → Open Developer Settings → Vencord Location → Change**, select the extracted `dist` folder. Fully quit and reopen Vesktop.
 3. In **Settings → Vencord → Plugins**, turn on **LocalAvatarDecorations** and restart. In **Edit Profile**, click the shirt icon beside **Main Profile** to open the Wardrobe.
 
@@ -19,13 +19,23 @@ pnpm install --frozen-lockfile
 pnpm build --dev
 ```
 
-Use the resulting `dist` folder in Vesktop as described above. The release build uses [Vencord commit `4a96887e`](https://github.com/Vendicated/Vencord/tree/4a96887e7ce14119a5f48b5cf13819fc1908ba3b). The corresponding Vencord source with the plugin already included is also available as `local-avatar-decorations-vencord-source.tar.gz`. Stock Vencord builds do not include this user plugin. For Discord Desktop instead of Vesktop, use the [Vencord source injection instructions](https://docs.vencord.dev/installing/#installing-your-custom-build).
+Use the resulting `dist` folder in Vesktop as described above. The release build uses [Vencord commit `4a96887e`](https://github.com/Vendicated/Vencord/tree/4a96887e7ce14119a5f48b5cf13819fc1908ba3b). Stock Vencord builds do not include this user plugin. For Discord Desktop instead of Vesktop, use the [Vencord source injection instructions](https://docs.vencord.dev/installing/#installing-your-custom-build).
+
+## Update the ZIP
+
+After rebuilding Vencord, run this from the LocalAvatarDecorations checkout:
+
+```sh
+python3 scripts/package.py /path/to/Vencord/dist
+```
+
+This replaces `local-avatar-decorations.zip` in place. To update Vesktop, extract it over your existing install folder and fully restart Vesktop. To update the relay, extract the same ZIP over its existing folder and restart the relay process. Your server config, member keys, and sessions are not included in the ZIP and stay in place.
 
 ## Use it
 
 - **Local Wardrobe.** In **Edit Profile**, click the shirt icon beside the **Main Profile** selector. You can also use **Vencord Toolbox → Open Local Wardrobe** or the plugin settings. The **Avatar** section has a searchable grid for avatar decorations, profile frames, nameplates, and profile effects. Select an item to preview it, then choose **Apply**. Select **None** in a category and apply to restore its Discord appearance. The **Reset all** trash icon clears all local overrides, and **Undo** restores the look while the Wardrobe is open.
-- **Saved looks.** Open **Saved looks** in the Wardrobe header to name and save the complete look, including pending selections, or choose one to load it into the draft. The **×** removes a saved copy without changing what you wear. Presets are stored per account on your device. If a saved image can’t load, the rest of the look still loads and that slot stays unchanged. If art becomes unavailable before Apply, the Wardrobe skips it and applies the remaining changes. If saving fails, the whole worn look stays unchanged.
-- **Profile appearance.** In the Wardrobe, open **Profile appearance** to upload an avatar, banner, or separate background image for the profile card. The live preview shows how they layer together. Add up to eight gradient stops, pick a color for each, and drag them or use the position controls. Adjust the angle and background dimming. Turn off **Show banner** to let the gradient run through the header. Turn off **Same gradient on both views** to edit the profile card and full profile separately. Changes across tabs stay in the draft until you select **Apply** in the footer. **Cancel** discards the draft. PNG, APNG, and GIF preserve animation where supported. JPG is converted to PNG. Profile images have a 2 MiB and 1024 × 1024 limit.
+- **Saved looks.** Open **Saved looks** in the Wardrobe header to load a look into the draft, or choose **Save current look…** to name and save the complete look, including pending selections. The **×** removes a saved copy without changing what you wear. Presets are stored per account on your device. If a saved image can’t load, the rest of the look still loads and that slot stays unchanged. If art becomes unavailable before Apply, the Wardrobe skips it and applies the remaining changes. If saving fails, the whole worn look stays unchanged.
+- **Profile appearance.** In the Wardrobe, open **Profile appearance** to upload an avatar, banner, or separate background image for the profile card. The live preview shows how they layer together. Add up to eight gradient stops, pick a color for each, and drag them or use the position controls. Adjust the angle and background dimming. Turn off **Show banner** to let the gradient run through the header. When **Same gradient on both views** is on, the full profile uses one continuous surface behind both panes. Turn it off to edit the profile card and full profile separately. Changes across tabs stay in the draft until you select **Apply** in the footer. **Cancel** discards the draft. PNG, APNG, and GIF preserve animation where supported. JPG is converted to PNG. Profile images have a 2 MiB and 1024 × 1024 limit.
 - **Decor presets.** Search Decor’s public collections, select a frame to preview it on your avatar, then apply it or star it. The public collections appear below favorites and recent choices in the same grid. Browsing public presets does not require a Decor login. This does not read your private Decor library or update what you wear on Decor.
 - **External gallery.** Under **Avatar → Import**, open [the decoration gallery](https://discord-decoration.art/discord_avatar_decoration/). Right-click a decoration and copy its image address, then paste that address into the Wardrobe. The plugin references one public image at a time and does not import the whole site. The first link may trigger Vencord’s image-host permission dialog. If you choose Allow, fully restart Vesktop and paste the link again.
 - **Display Name Style.** Open **Display Name** to pick a native Discord font, solid color or gradient, and effects such as Neon, Prism, or Glow. Hover over a font or effect to preview it, then select it. **Apply** changes how your name is drawn on this device. It doesn't rename your account and respects Discord's Display Name Styles accessibility setting.
